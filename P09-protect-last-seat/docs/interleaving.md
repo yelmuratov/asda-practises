@@ -58,5 +58,20 @@ A check-then-act race. If the check and the save were in one transaction it woul
 | Repair | Did it stop the double booking? | What it cost, measured |
 |---|---|---|
 | A lock inside the app (the list store checks and saves under one lock) | One instance: yes, `--race` now prints "Only one guest has R7." Two instances: no. | Almost nothing to run, and worth nothing once there are two processes: Step 4 sent Maya to 5080 and Omar to 5081 and got R108 **and** R109. The real app does not even pass this lock, because it uses the PostgreSQL store. |
+| `SELECT … FOR UPDATE` on a guard row (`room_booking_guard`, one row per room) | Yes | Omar's `FOR UPDATE` **waited 733 ms**, for as long as Maya held the row, and then his check saw 1 and refused. Every booking for a room queues behind the one in front, for as long as its transaction lasts. |
 
 A rule that several processes must obey has to live in the thing they all share. For this app that is PostgreSQL.
+
+### How I measured the guard-row repairs
+
+Two psql sessions run side by side: Maya's script holds its transaction open with `pg_sleep(1)` between its check and its save, like the slow step; Omar's script starts 0.3 s later. Each statement prints `clock_timestamp()`, and `\timing` gives how long it took. I used R7 for 20–22 November, because the double booking from Step 4 (R108, R109 on 12–14 November) was kept for Step 7.
+
+`FOR UPDATE` (times from Maya's `BEGIN`):
+
+```text
+0.000 s  Maya BEGIN, locks the R7 guard row, checks: 0
+0.281 s  Omar BEGIN, asks for the R7 guard row ... waits
+1.010 s  Maya INSERT R110
+1.014 s  Maya COMMIT, the lock is released
+1.015 s  Omar gets the row (his SELECT ... FOR UPDATE took 733 ms), checks: 1, refuses, inserts nothing
+```

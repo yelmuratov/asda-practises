@@ -382,3 +382,7 @@ My list store had no lock, so I added it: `Save` now checks for an overlap and a
 ## A second instance (Step 4)
 
 Two copies of the app (5080 and 5081, both slow, one database) and the tool with Omar sent to 5081: R108 and R109, double-booked again. No code changed. The real app uses the PostgreSQL store, which the Step 3 lock never touches; and even if it did, a second process has its own lock. A rule several processes must obey has to live in what they share: the database.
+
+## Guard row with FOR UPDATE (Step 5)
+
+`room_booking_guard` (one row per room, owned by Reservations, so Reservations still never writes the Rooms table), created in psql, then two psql sessions on R7 for 20–22 Nov, so that Step 4's double booking stayed for Step 7. Maya locked the R7 row and held it through a 1 s pause; Omar's `FOR UPDATE` waited 733 ms, then he saw Maya's R110 and refused. The timeline is in `interleaving.md`.
