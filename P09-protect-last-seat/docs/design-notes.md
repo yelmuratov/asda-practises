@@ -378,3 +378,7 @@ The second run (R106, R107) had EF Core's SQL log switched on, so the table in `
 ## A lock inside the app (Step 3)
 
 My list store had no lock, so I added it: `Save` now checks for an overlap and appends under one `Lock`, and the other methods read the list under the same lock (requests run on several threads). `Save` throws the new `OverlapRejectedException`, and `BookingService` turns it into `Unavailable`. `--race` now prints "Only one guest has R7."; 17 green.
+
+## A second instance (Step 4)
+
+Two copies of the app (5080 and 5081, both slow, one database) and the tool with Omar sent to 5081: R108 and R109, double-booked again. No code changed. The real app uses the PostgreSQL store, which the Step 3 lock never touches; and even if it did, a second process has its own lock. A rule several processes must obey has to live in what they share: the database.

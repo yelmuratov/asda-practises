@@ -57,4 +57,6 @@ A check-then-act race. If the check and the save were in one transaction it woul
 
 | Repair | Did it stop the double booking? | What it cost, measured |
 |---|---|---|
-| A lock inside the app (the list store checks and saves under one lock) | One instance: yes, `--race` now prints "Only one guest has R7." Two instances: not tried yet (Step 4). | Almost nothing to run. |
+| A lock inside the app (the list store checks and saves under one lock) | One instance: yes, `--race` now prints "Only one guest has R7." Two instances: no. | Almost nothing to run, and worth nothing once there are two processes: Step 4 sent Maya to 5080 and Omar to 5081 and got R108 **and** R109. The real app does not even pass this lock, because it uses the PostgreSQL store. |
+
+A rule that several processes must obey has to live in the thing they all share. For this app that is PostgreSQL.
