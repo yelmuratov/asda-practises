@@ -60,6 +60,7 @@ A check-then-act race. If the check and the save were in one transaction it woul
 | A lock inside the app (the list store checks and saves under one lock) | One instance: yes, `--race` now prints "Only one guest has R7." Two instances: no. | Almost nothing to run, and worth nothing once there are two processes: Step 4 sent Maya to 5080 and Omar to 5081 and got R108 **and** R109. The real app does not even pass this lock, because it uses the PostgreSQL store. |
 | `SELECT … FOR UPDATE` on a guard row (`room_booking_guard`, one row per room) | Yes | Omar's `FOR UPDATE` **waited 733 ms**, for as long as Maya held the row, and then his check saw 1 and refused. Every booking for a room queues behind the one in front, for as long as its transaction lasts. |
 | Optimistic version check (same guard row, `UPDATE … WHERE version = 0`) | Yes | **Nobody waited**: every statement took 3 ms or less. Omar claimed version 0 first; Maya's `UPDATE` matched 0 rows (0.8 ms), so she rolled back, read and checked again, and was refused. The loser does its work twice, and the retry needs a limit. |
+| Exclusion constraint `reservations_no_overlap` | Yes: one 201 and one 409 on one instance and on two, and a direct `INSERT` in psql is refused | Needs the `btree_gist` extension; the app must turn SQLSTATE 23P01 into a 409; it only covers a rule inside one table; and it would not switch on until I had cancelled R109. |
 
 A rule that several processes must obey has to live in the thing they all share. For this app that is PostgreSQL.
 
@@ -89,3 +90,24 @@ Version check (times from Maya's first read):
 1.004 s  Maya UPDATE ... WHERE version = 0 -> UPDATE 0, ROLLBACK
 1.006 s  Maya starts again: version 1, checks: 1, refuses
 ```
+
+## What it took to turn the constraint on
+
+The first try failed because a GiST index cannot compare text with `=` on its own:
+
+```text
+ERROR:  data type text has no default operator class for access method "gist"
+```
+
+After `CREATE EXTENSION btree_gist` it failed again, this time because of my own data: Step 4 had left two Confirmed reservations for R7 on 12–14 November.
+
+```text
+ERROR:  could not create exclusion constraint "reservations_no_overlap"
+DETAIL:  Key (room, daterange(check_in, check_out, '[)'::text))=(R7, [2026-11-12,2026-11-14)) conflicts with key (room, daterange(check_in, check_out, '[)'::text))=(R7, [2026-11-12,2026-11-14)).
+```
+
+I listed every pair of Confirmed reservations that share a room and a night (a self-join of `reservations`). There was one pair, R108 and R109. I cancelled R109, the later booking, with `DELETE /reservations/R109`, the same cancel the hotel uses; in a real hotel someone would also have to call Omar. After that the `ALTER TABLE` worked, and I dropped `room_booking_guard`, because the constraint needs no row to lock. A rule turned on over live data always starts like this: whatever broke it while nothing enforced it is still in the table.
+
+## What I kept
+
+The exclusion constraint, with the check in `BookingService` left in front of it. The constraint is the only repair that nothing can forget: a second instance, a new endpoint, a script or someone typing `INSERT` into psql all meet it. The check stays because it answers the ordinary case with a clean 409 before anything is written; the constraint is what keeps the rule when two requests pass the check together.

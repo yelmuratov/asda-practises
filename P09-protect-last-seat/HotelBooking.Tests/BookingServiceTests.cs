@@ -21,6 +21,7 @@ public class FakeNotificationSender(bool fail = false) : INotificationSender
 
 // The first six tests are the Step 2 characterization tests: they recorded what the P03 app did
 // and passed before, during and after the refactoring. Tests 7 and 8 were added in Step 7.
+// Test 9 is from P09: the store's own overlap promise.
 public class BookingServiceTests
 {
     private static readonly Room R7 = new("R7", "Standard");
@@ -110,5 +111,16 @@ public class BookingServiceTests
         var service = new BookingService([R7, R8], new InMemoryReservationStore(), sms);
         service.Reserve(Maya, R7, Nov(12, 14));
         Assert.Equal(1, sms.Sent);
+    }
+
+    // P09: Save itself refuses an overlap, with no BookingService and so no check in front of it. The
+    // list store keeps this promise with its lock; PostgreSQL keeps it with reservations_no_overlap.
+    [Fact]
+    public void The_store_refuses_an_overlapping_save_even_without_the_check()
+    {
+        var store = new InMemoryReservationStore();
+        store.Save(new Reservation("R101", Maya, R7, Nov(12, 14)));
+        Assert.Throws<OverlapRejectedException>(() => store.Save(new Reservation("R102", Omar, R7, Nov(13, 15))));
+        Assert.Equal(1, store.Count);
     }
 }

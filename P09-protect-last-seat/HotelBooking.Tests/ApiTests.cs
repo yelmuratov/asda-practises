@@ -11,8 +11,9 @@ using Microsoft.AspNetCore.TestHost;
 
 namespace HotelBooking.Tests;
 
-// The four API tests: HTTP in, HTTP out, with the reservations in a list. ASP.NET Core's test server
+// The API tests: HTTP in, HTTP out, with the reservations in a list. ASP.NET Core's test server
 // runs the web app inside the test, so they need no running server, no network and no database.
+// P07 wrote four, P08 added two for the cache and P09 one for two bookings at the same moment.
 public class ApiTests
 {
     private static readonly Room[] Rooms = [new("R7", "Standard"), new("R8", "Deluxe")];
@@ -23,27 +24,32 @@ public class ApiTests
     private const string OnlyR8 = """{"checkIn":"2026-11-12","checkOut":"2026-11-14","rooms":[{"number":"R8","type":"Deluxe"}],"next":null}""";
 
     // Redis's three commands on a dictionary, so the tests need no Redis. The tests take far less than
-    // 30 seconds, so the TTL can be ignored.
+    // 30 seconds, so the TTL can be ignored. One lock, because the P09 test sends two requests at once.
     private class InMemoryKeyValueStore : IKeyValueStore
     {
+        private readonly Lock _gate = new();
         private readonly Dictionary<string, string> _values = [];
-        public string? Get(string key) => _values.GetValueOrDefault(key);
-        public void Set(string key, string value, TimeSpan ttl) => _values[key] = value;
-        public void Increment(string key) => _values[key] = (int.Parse(_values.GetValueOrDefault(key, "0")) + 1).ToString();
+        public string? Get(string key) { lock (_gate) return _values.GetValueOrDefault(key); }
+        public void Set(string key, string value, TimeSpan ttl) { lock (_gate) _values[key] = value; }
+        public void Increment(string key) { lock (_gate) _values[key] = (int.Parse(_values.GetValueOrDefault(key, "0")) + 1).ToString(); }
     }
 
     // The web app with the in-memory store, counted for GET /stats, and the cache in a dictionary.
-    private static async Task<HttpClient> NewClient()
+    // slowStepMs widens the gap between check and save, as HOTEL_SLOW_STEP does for the real app.
+    private static async Task<(HttpClient Client, InMemoryReservationStore Store)> NewClientWithStore(int slowStepMs = 0)
     {
         var stats = new Stats();
-        var service = new BookingService(Rooms, new CountingReservationStore(new InMemoryReservationStore(), stats), new EmailNotificationSender());
+        var store = new InMemoryReservationStore();
+        var service = new BookingService(Rooms, new CountingReservationStore(store, stats), new EmailNotificationSender(), slowStepMs);
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         var app = builder.Build();
         HotelApi.Map(app, Rooms, work => work(service), stats, new AvailabilityCache(new InMemoryKeyValueStore())); // a list in memory has nothing to save at the end of a request
         await app.StartAsync();
-        return app.GetTestClient();
+        return (app.GetTestClient(), store);
     }
+
+    private static async Task<HttpClient> NewClient() => (await NewClientWithStore()).Client;
 
     private static async Task<string?> Title(HttpResponseMessage response) =>
         (await response.Content.ReadFromJsonAsync<Dictionary<string, object>>())?["title"].ToString();
@@ -110,5 +116,17 @@ public class ApiTests
         Assert.Equal(OnlyR8, await client.GetStringAsync(Search));
         Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync("/reservations/R101")).StatusCode);
         Assert.Equal(BothFree, await client.GetStringAsync(Search));
+    }
+
+    // P09: the race tool as a test. Both bookings are sent before either answer is awaited, so both pass
+    // the check during the 300 ms slow step; only the store's Save can stop the second one.
+    [Fact]
+    public async Task Two_bookings_at_the_same_moment_give_the_room_one_reservation()
+    {
+        var (client, store) = await NewClientWithStore(slowStepMs: 300);
+        var omarSameNights = new { guestName = "Omar", guestEmail = "omar@example.com", room = "R7", checkIn = "2026-11-12", checkOut = "2026-11-14" };
+        var answers = await Task.WhenAll(client.PostAsJsonAsync("/reservations", Maya), client.PostAsJsonAsync("/reservations", omarSameNights));
+        Assert.Equal(new[] { HttpStatusCode.Created, HttpStatusCode.Conflict }, answers.Select(answer => answer.StatusCode).Order());
+        Assert.Equal(1, store.CountConfirmed(Rooms[0], new DateRange(new DateOnly(2026, 11, 12), new DateOnly(2026, 11, 14))));
     }
 }

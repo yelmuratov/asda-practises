@@ -357,7 +357,7 @@ PostgreSQL and Redis are stopped with `docker compose down` (without `-v`), so P
 
 # P09 design notes
 
-P09 makes the double booking happen on purpose through the real app, writes down how it happens, and tries four repairs against it.
+P09 makes the double booking happen on purpose through the real app, writes down how it happens, tries four repairs, and keeps the one nothing can forget: an exclusion constraint in PostgreSQL. The API contract does not change: a refused booking is still `409 Unavailable`.
 
 ## Before
 
@@ -390,3 +390,11 @@ Two copies of the app (5080 and 5081, both slow, one database) and the tool with
 ## Guard row with a version (Step 6)
 
 The same row without a lock: read the version, check, then `UPDATE … WHERE version = 0`. I cancelled R110 and set the version back to 0 first. Nobody waited: Omar claimed version 0 and inserted R111; Maya's update matched 0 rows, so she rolled back, checked again and refused. Both guard-row repairs work, and both protect only code that remembers to use them.
+
+## The constraint (Step 7)
+
+- `ALTER TABLE` failed twice: first "no default operator class for access method gist" (fixed by `btree_gist`), then "could not create exclusion constraint" because of R108 and R109. A self-join found that one pair; I cancelled R109 through the API and the constraint went on. Then I dropped the guard table.
+- `db/init.sql`: `btree_gist` and the named constraint inside `CREATE TABLE`. Checked on a throwaway container from the same image: the extension, the constraint and the sequence are there, ids start at R101, and an overlapping insert is refused while Nora (arriving on Maya's check-out day) is accepted.
+- `PostgresReservationStore.Save` turns 23P01 on `reservations_no_overlap`, and nothing else, into `OverlapRejectedException`, and detaches the refused row so the end of the request does not send it again.
+- Two tests: `Two_bookings_at_the_same_moment_give_the_room_one_reservation` (API, 300 ms slow step) and `The_store_refuses_an_overlapping_save_even_without_the_check` (behaviour). 19 green. With the check in the list store's `Save` removed, exactly these two failed (the API test got `[Created, Created]`); put back, 19 green.
+- A direct `INSERT` in psql was refused. The race tool: one instance R112 201 and Omar 409; two instances R114 201 and Omar 409. R7 has one Confirmed row for 12–14 Nov.

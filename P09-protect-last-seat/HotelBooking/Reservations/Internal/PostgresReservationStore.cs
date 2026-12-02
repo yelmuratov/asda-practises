@@ -1,5 +1,6 @@
 using HotelBooking.Rooms;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace HotelBooking.Reservations.Internal;
 
@@ -36,8 +37,13 @@ public class ReservationsDb(DbContextOptions<ReservationsDb> options) : DbContex
 
 // Keeps the store promise with PostgreSQL. Program.cs creates one per request (a unit of work):
 // it remembers the reservations it hands out, and SaveChanges writes what changed at the end.
+// P09: the overlap promise of Save is kept by the exclusion constraint in db/init.sql.
 public class PostgresReservationStore(ReservationsDb db, IReadOnlyList<Room> rooms) : IReservationStore
 {
+    // SQLSTATE 23P01 means "a row conflicts with an exclusion constraint"; the name says which one.
+    private const string ExclusionViolation = "23P01";
+    private const string NoOverlapConstraint = "reservations_no_overlap";
+
     private readonly List<(ReservationRow Row, Reservation Reservation)> loaded = [];
 
     // SELECT count(*).
@@ -54,14 +60,28 @@ public class PostgresReservationStore(ReservationsDb db, IReadOnlyList<Room> roo
 
     public void Save(Reservation reservation)
     {
-        db.Reservations.Add(new ReservationRow
+        var entry = db.Reservations.Add(new ReservationRow
         {
             Id = reservation.Id, GuestName = reservation.Guest.Name, GuestEmail = reservation.Guest.Email,
             Room = reservation.Room.Number, CheckIn = reservation.Stay.CheckIn, CheckOut = reservation.Stay.CheckOut,
             Status = reservation.Status.ToString(),
         });
-        db.SaveChanges(); // INSERT now, so a second R101 is refused here by the primary key
+        try
+        {
+            db.SaveChanges(); // INSERT now: the constraint answers here, not at the end of the request
+        }
+        catch (DbUpdateException error) when (IsOverlapRefusal(error))
+        {
+            // Forget the refused row, or the SaveChanges at the end of the request would send it again.
+            entry.State = EntityState.Detached;
+            throw new OverlapRejectedException($"{reservation.Room.Number} already has a confirmed reservation for these nights.");
+        }
     }
+
+    // Only this one refusal means "the room is taken". A duplicate id (23505) or any other error is a real
+    // fault, so it is not turned into a 409 that would hide it.
+    private static bool IsOverlapRefusal(DbUpdateException error) =>
+        error.InnerException is PostgresException { SqlState: ExclusionViolation, ConstraintName: NoOverlapConstraint };
 
     // SELECT ... WHERE id = ...: builds the Reservation and remembers it until the end of the request.
     public Reservation? Find(string id)
