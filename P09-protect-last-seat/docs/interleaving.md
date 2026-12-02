@@ -1,0 +1,59 @@
+# The interleaving that double-books R7
+
+The rule: **a room never has two Confirmed reservations for the same night** (R3 in `requirements.md`, S2 in `quality-scenarios.md`). Before P09 the only thing keeping it was the check in `BookingService.Reserve`: ask whether the room is free, then save. This file is how that check let two guests have R7, what I tried against it and what each repair cost.
+
+## What I ran
+
+The app on http://localhost:5080 with `HOTEL_SLOW_STEP=1` (every booking waits 1 s between its check and its save), R7 free for 12–14 November, then `dotnet run tools/race-http.cs`:
+
+```text
+Maya and Omar book R7 for 2026-11-12 to 2026-11-14 at the same moment.
+
+Maya -> after 1.08 s: 201 Created {"id":"R104","status":"Confirmed","notificationFailed":false}
+Omar -> after 1.52 s: 201 Created {"id":"R105","status":"Confirmed","notificationFailed":false}
+
+Accepted bookings for R7 on 12-14 Nov: 2
+DOUBLE BOOKED: R7 was sold twice for the same nights.
+```
+
+And in psql:
+
+```text
+  id  | room |  check_in  | check_out  |  status
+------+------+------------+------------+-----------
+ R104 | R7   | 2026-11-12 | 2026-11-14 | Confirmed
+ R105 | R7   | 2026-11-12 | 2026-11-14 | Confirmed
+(2 rows)
+```
+
+The ids are R104 and R105, not R101 and R102, because my database still had R101–R103 from P07 and P08 and the new sequence starts above them.
+
+## The interleaving, statement by statement
+
+I ran the race once more with EF Core's SQL log switched on (`Logging__LogLevel__Microsoft.EntityFrameworkCore.Database.Command=Information`) and wrote the statements down in the order the log shows them. That run gave R106 and R107.
+
+| # | Maya's request | Omar's request (sent 0.5 s later) | R7, 12–14 Nov, in PostgreSQL |
+|---|---|---|---|
+| 1 | `SELECT EXISTS (… overlap …)` → false | | no Confirmed reservation |
+| 2 | waits (slow step) | `SELECT EXISTS (… overlap …)` → false | unchanged: Maya has saved nothing yet |
+| 3 | `SELECT nextval('reservation_ids')` → 106 | waits (slow step) | unchanged |
+| 4 | `INSERT R106`, saved at once → 201 | waits (slow step) | R106 Confirmed, visible to everyone |
+| 5 | | `SELECT nextval('reservation_ids')` → 107 | R106 |
+| 6 | | `INSERT R107`, saved at once → 201 | R106 and R107 Confirmed for the same nights |
+
+Both checks told the truth when they ran. Omar decided at row 2 and never asked again: at row 6 Maya's row had already been visible for half a second, and nothing in his request looked. The bug is the gap between row 2 and row 6. The check and the save are two separate statements, and another request fits between them.
+
+In my app the two statements are not even in one database transaction: the unit of work is a `DbContext` per request, and the `INSERT` is saved on its own. So raising the isolation level alone would change nothing here, because there is no transaction around the check and the save for it to apply to.
+
+## Which anomaly this is
+
+A check-then-act race. If the check and the save were in one transaction it would be **write skew**: both transactions read the same set (the Confirmed reservations that overlap the stay), both find it empty, and each inserts a different row. It is not a lost update, because neither request overwrites the other's row. Repeatable Read does not stop it, because no row that either request read ever changes. Serializable would stop it, by noticing the pattern and aborting one transaction, which then has to be retried.
+
+## Why locking the reservation rows cannot fix it
+
+`SELECT … FOR UPDATE` locks the rows the query returns. At row 1 and row 2 the overlap query returns no rows, so there is nothing to lock, and both requests go on. You cannot lock a reservation that does not exist yet. That is why Step 5 locks a row that always exists instead.
+
+## The four repairs, and what each one cost
+
+| Repair | Did it stop the double booking? | What it cost, measured |
+|---|---|---|

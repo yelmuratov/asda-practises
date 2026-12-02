@@ -370,3 +370,7 @@ Run on 2026-12-02 at 18:38, on the unchanged copy of the P08 folder, with Postgr
 - `tools/race-http.cs` sends Maya, then Omar 0.5 s later, for R7 12–14 Nov, after one warm-up `GET /stats`. JSON is written as text and `PublishAot=false` is set, as in `measure.cs`, so it needs nothing new.
 
 I cancelled R101 with `DELETE /reservations/R101` to free the nights, then ran the tool: Maya R104 201, Omar R105 201, and psql showed two Confirmed rows for R7. Checks still 17 green: nothing was repaired yet.
+
+## The trace (Step 2)
+
+The second run (R106, R107) had EF Core's SQL log switched on, so the table in `interleaving.md` is the real order of the statements: Maya checks, Omar checks, Maya gets an id and inserts, Omar gets an id and inserts. Omar's insert came half a second after Maya's row was saved; he simply never looked again. In my app the check and the insert are not even in one transaction, so a stricter isolation level alone would not help.
