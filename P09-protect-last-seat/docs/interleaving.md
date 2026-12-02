@@ -110,4 +110,4 @@ I listed every pair of Confirmed reservations that share a room and a night (a s
 
 ## What I kept
 
-The exclusion constraint, with the check in `BookingService` left in front of it. The constraint is the only repair that nothing can forget: a second instance, a new endpoint, a script or someone typing `INSERT` into psql all meet it. The check stays because it answers the ordinary case with a clean 409 before anything is written; the constraint is what keeps the rule when two requests pass the check together.
+The exclusion constraint, with the check in `BookingService` left in front of it. The constraint is the only repair that nothing can forget: a second instance, a new endpoint, a script or someone typing `INSERT` into psql all meet it. The check stays because it answers the ordinary case with a clean 409 before anything is written; the constraint is what keeps the rule when two requests pass the check together. The decision and the rejected repairs are in `adr-003-booking-concurrency.md`.

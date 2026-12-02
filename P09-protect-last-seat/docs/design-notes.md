@@ -398,3 +398,30 @@ The same row without a lock: read the version, check, then `UPDATE … WHERE ver
 - `PostgresReservationStore.Save` turns 23P01 on `reservations_no_overlap`, and nothing else, into `OverlapRejectedException`, and detaches the refused row so the end of the request does not send it again.
 - Two tests: `Two_bookings_at_the_same_moment_give_the_room_one_reservation` (API, 300 ms slow step) and `The_store_refuses_an_overlapping_save_even_without_the_check` (behaviour). 19 green. With the check in the list store's `Save` removed, exactly these two failed (the API test got `[Created, Created]`); put back, 19 green.
 - A direct `INSERT` in psql was refused. The race tool: one instance R112 201 and Omar 409; two instances R114 201 and Omar 409. R7 has one Confirmed row for 12–14 Nov.
+
+## ADR-003 (Step 8)
+
+`adr-003-booking-concurrency.md`: the constraint, with the check kept in front, and the three rejected repairs with their measured costs, plus Serializable. I also updated S2 in `quality-scenarios.md` (met for one pair; 100 pairs with the load tests) and R3 in `requirements.md`.
+
+## After
+
+Run on 2026-12-02 at 18:46:
+- Checks: 19 passed, 0 failed (9 behaviour, 3 architecture, 7 API).
+- `--demo` prints the same nine lines as Before; `--race` prints "Only one guest has R7."
+- The race tool: one 201 and one 409, on one instance and on two; before P09 two 201s.
+- A direct overlapping `INSERT` in psql: refused by `reservations_no_overlap`.
+
+## Check and hand-over
+
+Checked on 2026-12-02 against the P09 checklist:
+
+- [x] Checks: 19 green.
+- [x] `--race`: "Only one guest has R7." (was "Double booking!").
+- [x] The race tool, one instance and two instances: one 201 Created and one 409 Conflict.
+- [x] psql: exactly one Confirmed reservation for R7 on 12–14 Nov.
+- [x] A direct `INSERT` in psql: refused, conflicting key value violates exclusion constraint "reservations_no_overlap".
+- [x] `docs/interleaving.md`: my own run, the trace, the anomaly, and all four repairs with what each cost.
+- [x] `docs/adr-003-booking-concurrency.md`: decision, rejected alternatives with costs, consequences, revisit when.
+- [x] `db/init.sql`: `btree_gist`, the named constraint and the id sequence.
+
+PostgreSQL and Redis are stopped with `docker compose down` (without `-v`), so P10 starts from this data. I work alone, so the folder is pushed to GitHub instead of copied to a partner's laptop.

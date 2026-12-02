@@ -20,7 +20,7 @@ Proof: Maya books R7 12-14 Nov: Accepted R101
 A room never has two Confirmed bookings on the same night. Check-out must be after check-in.
 Check: Omar asks for R7 on 13–15 November → Unavailable. 15–15 November → InvalidDates.
 Proof: Omar books R7 13-15 Nov: Unavailable; Omar books R8 15-15 Nov: InvalidDates; Nora books R7 14-16 Nov: Accepted R102
-Not proven for two requests at the same moment: the race run gave R7 two Confirmed reservations for 12–14 November (design-notes.md, "The race").
+Two requests at the same moment: before P09 the race gave R7 two Confirmed reservations for 12–14 November (design-notes.md, "The race"). Since P09 PostgreSQL itself refuses the second one (constraint `reservations_no_overlap`), on one instance and on two (interleaving.md).
 
 More examples:
 - Maya R7 12–14 → Confirmed (already booked: nights of the 12th and 13th)

@@ -36,7 +36,7 @@ p95 instead of the average: 199 fast searches and one 30-second search still ave
 | Artifact | `BookingService.Reserve` and the reservation store |
 | Response | One guest of each pair is Confirmed; the other gets Unavailable |
 | Measure | Exactly 1 Confirmed reservation per pair (100 in total); 0 double bookings |
-| Checked in | P09. Not met today: the P03/P04 race demo gave 2 Confirmed reservations for one pair |
+| Checked in | P09: met for one pair. The race tool gives one 201 and one 409 on one instance and on two, the database refuses an overlapping `INSERT` from psql, and two tests keep it (`interleaving.md`, ADR-003). Before P09 the same pair gave 2 Confirmed reservations. The run with 100 pairs is left for the load tests (P23) |
 
 ## S3 · Availability: a failed message keeps the booking
 
