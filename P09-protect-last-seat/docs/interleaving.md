@@ -57,3 +57,4 @@ A check-then-act race. If the check and the save were in one transaction it woul
 
 | Repair | Did it stop the double booking? | What it cost, measured |
 |---|---|---|
+| A lock inside the app (the list store checks and saves under one lock) | One instance: yes, `--race` now prints "Only one guest has R7." Two instances: not tried yet (Step 4). | Almost nothing to run. |

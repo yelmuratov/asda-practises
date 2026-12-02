@@ -374,3 +374,7 @@ I cancelled R101 with `DELETE /reservations/R101` to free the nights, then ran t
 ## The trace (Step 2)
 
 The second run (R106, R107) had EF Core's SQL log switched on, so the table in `interleaving.md` is the real order of the statements: Maya checks, Omar checks, Maya gets an id and inserts, Omar gets an id and inserts. Omar's insert came half a second after Maya's row was saved; he simply never looked again. In my app the check and the insert are not even in one transaction, so a stricter isolation level alone would not help.
+
+## A lock inside the app (Step 3)
+
+My list store had no lock, so I added it: `Save` now checks for an overlap and appends under one `Lock`, and the other methods read the list under the same lock (requests run on several threads). `Save` throws the new `OverlapRejectedException`, and `BookingService` turns it into `Unavailable`. `--race` now prints "Only one guest has R7."; 17 green.

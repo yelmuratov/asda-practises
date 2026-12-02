@@ -19,7 +19,16 @@ public class BookingService(IReadOnlyList<Room> rooms, IReservationStore store, 
         Thread.Sleep(slowStepMs); // 0 normally; the race (and HOTEL_SLOW_STEP) widens the gap between check and save
 
         var reservation = new Reservation(store.NextReservationId(), guest, room, stay);
-        store.Save(reservation);
+        try
+        {
+            store.Save(reservation);
+        }
+        catch (OverlapRejectedException)
+        {
+            // P09: another booking for this room was saved after our check and before our save. The check
+            // was true when it ran; the guest gets the same answer as if it had seen that booking.
+            return new("Unavailable");
+        }
         try
         {
             // Notifications gets its own message with the five fields it needs, not the Reservation.

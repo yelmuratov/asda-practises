@@ -12,6 +12,9 @@ public interface IReservationStore
     // gets at the same moment; R{101 + Count} gave R101 to two requests that counted before either saved.
     string NextReservationId();
 
+    // Writes the reservation, or throws OverlapRejectedException if the room already has a Confirmed
+    // reservation sharing a night with it. BookingService checks first (HasOverlap) and usually answers
+    // from that; this promise is what keeps the rule when two requests pass that check at the same moment.
     void Save(Reservation reservation);
     Reservation? Find(string id);
     int CountConfirmed(Room room, DateRange stay);
