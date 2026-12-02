@@ -59,8 +59,11 @@ A check-then-act race. If the check and the save were in one transaction it woul
 |---|---|---|
 | A lock inside the app (the list store checks and saves under one lock) | One instance: yes, `--race` now prints "Only one guest has R7." Two instances: no. | Almost nothing to run, and worth nothing once there are two processes: Step 4 sent Maya to 5080 and Omar to 5081 and got R108 **and** R109. The real app does not even pass this lock, because it uses the PostgreSQL store. |
 | `SELECT … FOR UPDATE` on a guard row (`room_booking_guard`, one row per room) | Yes | Omar's `FOR UPDATE` **waited 733 ms**, for as long as Maya held the row, and then his check saw 1 and refused. Every booking for a room queues behind the one in front, for as long as its transaction lasts. |
+| Optimistic version check (same guard row, `UPDATE … WHERE version = 0`) | Yes | **Nobody waited**: every statement took 3 ms or less. Omar claimed version 0 first; Maya's `UPDATE` matched 0 rows (0.8 ms), so she rolled back, read and checked again, and was refused. The loser does its work twice, and the retry needs a limit. |
 
 A rule that several processes must obey has to live in the thing they all share. For this app that is PostgreSQL.
+
+The two middle repairs answer the same question in opposite ways: `FOR UPDATE` makes the loser **wait**, the version check makes the loser **redo**. Both work, and both only protect code that remembers to take the lock or check the version.
 
 ### How I measured the guard-row repairs
 
@@ -74,4 +77,15 @@ Two psql sessions run side by side: Maya's script holds its transaction open wit
 1.010 s  Maya INSERT R110
 1.014 s  Maya COMMIT, the lock is released
 1.015 s  Omar gets the row (his SELECT ... FOR UPDATE took 733 ms), checks: 1, refuses, inserts nothing
+```
+
+Version check (times from Maya's first read):
+
+```text
+0.000 s  Maya reads version 0 (no lock), checks: 0
+0.302 s  Omar reads version 0 (no lock, no wait), checks: 0
+0.305 s  Omar UPDATE ... WHERE version = 0 -> UPDATE 1
+0.307 s  Omar INSERT R111, COMMIT
+1.004 s  Maya UPDATE ... WHERE version = 0 -> UPDATE 0, ROLLBACK
+1.006 s  Maya starts again: version 1, checks: 1, refuses
 ```

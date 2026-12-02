@@ -386,3 +386,7 @@ Two copies of the app (5080 and 5081, both slow, one database) and the tool with
 ## Guard row with FOR UPDATE (Step 5)
 
 `room_booking_guard` (one row per room, owned by Reservations, so Reservations still never writes the Rooms table), created in psql, then two psql sessions on R7 for 20–22 Nov, so that Step 4's double booking stayed for Step 7. Maya locked the R7 row and held it through a 1 s pause; Omar's `FOR UPDATE` waited 733 ms, then he saw Maya's R110 and refused. The timeline is in `interleaving.md`.
+
+## Guard row with a version (Step 6)
+
+The same row without a lock: read the version, check, then `UPDATE … WHERE version = 0`. I cancelled R110 and set the version back to 0 first. Nobody waited: Omar claimed version 0 and inserted R111; Maya's update matched 0 rows, so she rolled back, checked again and refused. Both guard-row repairs work, and both protect only code that remembers to use them.
