@@ -6,24 +6,35 @@ namespace HotelBooking.Notifications.Internal;
 // confirmation on a queue and returns. A background worker takes them off one at a time and gives
 // them to the real sender, after the guest already has their answer.
 // Step 3: it counts what it takes, refuses, sends and fails to send (GET /stats shows them).
+// Step 4: the queue holds at most `capacity` confirmations; `workers` workers send them.
 public sealed class QueuedNotificationSender : ICountingNotificationSender
 {
     private readonly INotificationSender _sender;
-    // Not SingleReader: that faster variant cannot say how many items it holds, and Counts needs it.
-    private readonly Channel<Confirmation> _queue = Channel.CreateUnbounded<Confirmation>();
+    private readonly Channel<Confirmation> _queue;
     private long _accepted, _rejected, _completed, _failed;
 
-    public QueuedNotificationSender(INotificationSender sender)
+    public QueuedNotificationSender(INotificationSender sender, int capacity = 10, int workers = 1)
     {
         _sender = sender;
-        _ = Task.Run(SendAll); // the worker: runs as long as the app does
+        // FullMode Wait together with TryWrite: on a full queue TryWrite answers false at once, so the
+        // booking never waits and the refusal can be counted. DropWrite would not wait either, but it
+        // throws the new item away and still answers true, so nobody would ever know (checked).
+        _queue = Channel.CreateBounded<Confirmation>(new BoundedChannelOptions(capacity) { FullMode = BoundedChannelFullMode.Wait });
+        for (var worker = 0; worker < workers; worker++) _ = Task.Run(SendAll); // they run as long as the app does
     }
 
-    // Takes a moment: the email itself is sent later by the worker.
+    // Takes a moment and never waits: the email itself is sent later by a worker.
     public void SendConfirmation(Confirmation confirmation)
     {
-        if (_queue.Writer.TryWrite(confirmation)) Interlocked.Increment(ref _accepted);
-        else Interlocked.Increment(ref _rejected); // never, while the queue has no limit
+        if (_queue.Writer.TryWrite(confirmation))
+        {
+            Interlocked.Increment(ref _accepted);
+            return;
+        }
+        Interlocked.Increment(ref _rejected);
+        // A sender says "not sent" by throwing. BookingService already turns that into Accepted with
+        // NotificationFailed (R6), so the booking stands and the guest is told the email is not coming.
+        throw new InvalidOperationException("The confirmation queue is full, so this email will not be sent.");
     }
 
     public NotificationCounts Counts() => new(Interlocked.Read(ref _accepted), Interlocked.Read(ref _rejected),

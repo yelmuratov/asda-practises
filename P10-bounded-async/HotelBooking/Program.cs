@@ -9,6 +9,7 @@
 //   HOTEL_PORT=5081     a second copy of the app on another port, against the same database
 // P10, also for experiments:
 //   HOTEL_EMAIL_SECONDS=1   the confirmation email takes 1 s, like a real mail server
+//   HOTEL_QUEUE_CAPACITY=10, HOTEL_WORKERS=1   the confirmation queue's limit and its workers (these are the defaults)
 using System.Globalization;
 using HotelBooking.Api;
 using HotelBooking.Notifications.Internal;
@@ -47,7 +48,10 @@ void RunApi()
     var databases = app.Services.GetRequiredService<IDbContextFactory<ReservationsDb>>();
     var email = new EmailNotificationSender(double.Parse(Environment.GetEnvironmentVariable("HOTEL_EMAIL_SECONDS") ?? "0", CultureInfo.InvariantCulture));
     // P10: the booking puts the confirmation on a queue and answers; a background worker sends it.
-    var notifications = new QueuedNotificationSender(email);
+    // The queue holds at most 10 (HOTEL_QUEUE_CAPACITY); when it is full a confirmation is refused and counted.
+    var notifications = new QueuedNotificationSender(email,
+        int.Parse(Environment.GetEnvironmentVariable("HOTEL_QUEUE_CAPACITY") ?? "10"),
+        int.Parse(Environment.GetEnvironmentVariable("HOTEL_WORKERS") ?? "1"));
     var stats = new Stats();
     // Connect stops the app here if Redis is not running.
     var redis = ConnectionMultiplexer.Connect($"localhost:{Environment.GetEnvironmentVariable("HOTEL_REDIS_PORT") ?? "16379"}");

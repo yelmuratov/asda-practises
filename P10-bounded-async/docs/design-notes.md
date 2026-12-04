@@ -452,3 +452,9 @@ One trap: the single-reader unbounded channel cannot say how many items it holds
 
 The burst into the unbounded queue: 30 accepted, 29 queued, all sent 30 s later. Measured with a small program: 30,000 waiting emails are 5 MB and 8 h 20 min of sending. 19 green.
 
+## The bound (Step 4)
+
+The channel is now bounded: at most `HOTEL_QUEUE_CAPACITY` confirmations (default 10), sent by `HOTEL_WORKERS` workers (default 1). `SendConfirmation` uses `TryWrite` on a channel whose `FullMode` is `Wait`, so a full queue answers false at once and nothing waits. I checked the other mode first: with `DropWrite` four `TryWrite` calls into a channel of two all answered true and only two items were kept, so a refusal would be invisible.
+
+When the queue is full the confirmation is refused, counted in `notificationsRejected`, and the sender throws. Throwing is how every sender in this app says "not sent", and `BookingService` already turns it into Accepted with `NotificationFailed` (R6). So the booking is still a 201, and its answer says `notificationFailed: true`: the guest learns the email is not coming. This changes what that field means, because the email is now sent after the answer: it reports a refusal, and an email that fails later can only show in `notificationsFailed`. Both are written in `openapi.yaml`. 19 green.
+

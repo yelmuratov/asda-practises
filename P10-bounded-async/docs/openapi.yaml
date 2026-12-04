@@ -149,7 +149,10 @@ components:
         status: { type: string, enum: [Confirmed] }
         notificationFailed:
           type: boolean
-          description: True when the booking is saved but the confirmation message could not be sent (rule R6).
+          description: >-
+            True when the booking is saved but its confirmation email will not be sent (rule R6). Since 1.2.0
+            the email is sent after this answer, so this is true when the email queue was full and refused it;
+            an email that fails later, after the answer, is counted in GET /stats as notificationsFailed.
     Stats:
       type: object
       required: [searches, databaseQueries, cacheHits, cacheMisses]
@@ -159,7 +162,7 @@ components:
         cacheHits: { type: integer, minimum: 0, description: Searches answered from a copy in Redis. }
         cacheMisses: { type: integer, minimum: 0, description: Searches that found no copy and asked PostgreSQL. }
         notificationsAccepted: { type: integer, minimum: 0, description: Confirmation emails the queue took. }
-        notificationsRejected: { type: integer, minimum: 0, description: Confirmation emails the queue refused. The booking was still saved. }
+        notificationsRejected: { type: integer, minimum: 0, description: Confirmation emails the queue refused because it was full. Those bookings were still saved and answered notificationFailed true. }
         notificationsCompleted: { type: integer, minimum: 0, description: Confirmation emails the worker has sent. }
         notificationsFailed: { type: integer, minimum: 0, description: Confirmation emails the worker tried to send and could not. }
         notificationsQueued: { type: integer, minimum: 0, description: Confirmation emails waiting right now. }
