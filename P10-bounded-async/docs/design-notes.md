@@ -458,3 +458,9 @@ The channel is now bounded: at most `HOTEL_QUEUE_CAPACITY` confirmations (defaul
 
 When the queue is full the confirmation is refused, counted in `notificationsRejected`, and the sender throws. Throwing is how every sender in this app says "not sent", and `BookingService` already turns it into Accepted with `NotificationFailed` (R6). So the booking is still a 201, and its answer says `notificationFailed: true`: the guest learns the email is not coming. This changes what that field means, because the email is now sent after the answer: it reports a refusal, and an email that fails later can only show in `notificationsFailed`. Both are written in `openapi.yaml`. 19 green.
 
+## Backpressure (Step 5)
+
+The burst against the bound: 30 bookings saved, 11 confirmations accepted, 19 refused, and 19 guests told `notificationFailed: true`; 11 s later all 11 were sent. With a mail server that stops answering (10 minutes an email) the bookings were just as fast and the refusals just as counted: S3's response, apart from a send that hangs for ever, which needs a timeout in a real sender.
+
+Two tests in `NotificationQueueTests.cs`: `A_booking_does_not_wait_for_a_slow_email` (under 500 ms with a 1 s sender, email not sent yet) and `A_burst_bigger_than_the_bound_is_refused_counted_and_reported` (checks what the bound promises, not an exact split, plus that every refusal reached its guest). 21 green. With the sender called directly inside `SendConfirmation` again, both failed ("the booking took 1000 ms"); put back, 21 green.
+

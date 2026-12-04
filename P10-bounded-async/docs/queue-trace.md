@@ -67,3 +67,48 @@ What would a burst of 30,000 do? I measured it instead of guessing: a small prog
 ```
 
 So 30,000 would not run the machine out of memory (5 MB). It would do something worse for the hotel, quietly: the last guest's email would go out 8 hours 20 minutes later, every restart in those 8 hours would throw away whatever was still waiting, and the app would go on accepting more as if all was well. If the mail server were down instead of slow, the queue would never shrink at all, and at about 175 bytes an email memory is the limit in the end. A queue without a limit still has one; nobody chose it.
+
+## With a bound, and counted refusals
+
+The queue now holds at most 10 confirmations. When it is full, a confirmation is refused at once and counted, and that booking's 201 says `notificationFailed: true`. `dotnet run tools/burst.cs 2027-03` with the 1 s sender:
+
+```text
+Sending 30 bookings for 2027-03, one after another...
+
+Accepted: 30 (of them told notificationFailed: 19)
+Refused:  0
+Slowest booking: 197 ms
+Total: 0.4 s
+
+GET /stats
+{"searches":0,"databaseQueries":90,"cacheHits":0,"cacheMisses":0,"notificationsAccepted":11,"notificationsRejected":19,"notificationsCompleted":0,"notificationsFailed":0,"notificationsQueued":10}
+```
+
+11 s later:
+
+```text
+{"searches":0,"databaseQueries":90,"cacheHits":0,"cacheMisses":0,"notificationsAccepted":11,"notificationsRejected":19,"notificationsCompleted":11,"notificationsFailed":0,"notificationsQueued":0}
+```
+
+- All 30 bookings were saved (30 Confirmed rows for March 2027 in psql) and answered quickly, as before.
+- accepted 11 + rejected 19 = 30. Queued never went above 10; the 11th was the one the worker was already sending.
+- 19 refusals, and exactly 19 guests were told `notificationFailed: true`. A refused email is not a refused room, and it is not a secret either.
+- After 11 s: accepted 11 = completed 11 + failed 0 + queued 0. Everything the queue took, it sent.
+
+The exact 11/19 split depends on whether the worker took one confirmation during the burst. In the test, where the burst takes well under a millisecond, it can be 10/20. What always holds: queued ≤ 10, every booking is accepted, rejected equals the number of guests told, and accepted = completed + failed + queued once the worker is idle (one more may be in flight while it sends).
+
+In normal running `notificationsRejected` should stay at 0. If it grows when nothing unusual is happening, the mail server is slower than the bookings arrive, so the sender, the number of workers or the bound is wrong, and `notificationsQueued` sitting at 10 says the queue is full all the time.
+
+### When the mail server stops answering (S3)
+
+The same burst (April 2027) with every email taking 10 minutes, as if the mail server had stopped answering:
+
+```text
+Accepted: 30 (of them told notificationFailed: 19)
+Slowest booking: 236 ms
+Total: 0.4 s
+{"notificationsAccepted":11,"notificationsRejected":19,"notificationsCompleted":0,"notificationsFailed":0,"notificationsQueued":10}
+20 s later: the same counters
+```
+
+Every booking was saved (30 Confirmed rows for April 2027) and answered in under a quarter of a second, and the 19 refused emails were counted and reported to their guests. That is what S3 asks for. What it does not yet cover: the 11 accepted emails wait behind a server that never answers, and nothing turns a hung send into a counted failure. A real sender needs a timeout for that.
