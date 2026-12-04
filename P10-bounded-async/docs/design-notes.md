@@ -444,3 +444,11 @@ With a 1 s sender: one booking 1.17 s (18 ms with the instant sender), 30 bookin
 
 `Notifications/Internal/QueuedNotificationSender.cs` implements `INotificationSender`: `SendConfirmation` writes the confirmation into a `System.Threading.Channels` channel and returns; one worker (`Task.Run`) reads the channel and calls the real sender. The wiring wraps the email sender in it and gives that to `BookingService`, which did not change: the P04 contract is why. The queue has no limit yet. With the 1 s sender a booking answers in 36 ms. 19 green.
 
+## The unbounded queue (Step 3)
+
+To see what is in memory the queue needs numbers, so I added them here: `NotificationCounts` (accepted, rejected, completed, failed, queued) and `ICountingNotificationSender` in the Notifications contract, and `GET /stats` shows them after the P08 counters when the app is wired with a queue (the tests' app has none, so their `/stats` answer is unchanged). `docs/openapi.yaml` is 1.2.0: five optional properties on Stats, so no client breaks. A fifth counter, `failed`, is my addition: a send that fails in the worker happens after the guest's answer, so this counter is the only place it can show (S3 asks for every failed message to be counted).
+
+One trap: the single-reader unbounded channel cannot say how many items it holds (`Count` throws `NotSupportedException`), and my first run crashed on `/stats`. The ordinary unbounded channel can.
+
+The burst into the unbounded queue: 30 accepted, 29 queued, all sent 30 s later. Measured with a small program: 30,000 waiting emails are 5 MB and 8 h 20 min of sending. 19 green.
+

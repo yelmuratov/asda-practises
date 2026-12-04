@@ -38,3 +38,32 @@ next booking (Omar, R8, 26-27 Jan 2027):               201 in 0.036 s
 ```
 
 36 ms instead of 1.17 s, with the same slow mail server. The emails are still sent, one a second, but nobody waits for them.
+
+## Why an unbounded queue is not the answer
+
+To see what is waiting, the queued sender now counts what it accepts, refuses, sends and fails to send, and `GET /stats` shows those counters with the number queued. The queue still has no limit. `dotnet run tools/burst.cs 2027-02` with the 1 s sender:
+
+```text
+Sending 30 bookings for 2027-02, one after another...
+
+Accepted: 30 (of them told notificationFailed: 0)
+Refused:  0
+Slowest booking: 195 ms
+Total: 0.4 s
+
+GET /stats
+{"searches":0,"databaseQueries":90,"cacheHits":0,"cacheMisses":0,"notificationsAccepted":30,"notificationsRejected":0,"notificationsCompleted":0,"notificationsFailed":0,"notificationsQueued":29}
+```
+
+10 s later: completed 10, queued 19. 30 s later: completed 30, queued 0.
+
+Every guest was answered in 0.4 s for all 30 bookings (the slowest one was the first, warm-up). But 29 emails were sitting in the app's memory (the 30th was being sent), and nothing refused them.
+
+What would a burst of 30,000 do? I measured it instead of guessing: a small program filled the same `QueuedNotificationSender` behind a sender that never finishes.
+
+```text
+   30,000 confirmations: queued 29,999,   5.0 MB, 175 bytes each; at 1 email/s the last one goes out after 08:20:00
+1,000,000 confirmations: queued 999,999, 168.5 MB, 177 bytes each; at 1 email/s the last one goes out after 11.13:46:40
+```
+
+So 30,000 would not run the machine out of memory (5 MB). It would do something worse for the hotel, quietly: the last guest's email would go out 8 hours 20 minutes later, every restart in those 8 hours would throw away whatever was still waiting, and the app would go on accepting more as if all was well. If the mail server were down instead of slow, the queue would never shrink at all, and at about 175 bytes an email memory is the limit in the end. A queue without a limit still has one; nobody chose it.

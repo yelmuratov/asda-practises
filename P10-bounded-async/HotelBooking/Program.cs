@@ -65,7 +65,7 @@ void RunApi()
         return result;
     }
 
-    HotelApi.Map(app, rooms, UnitOfWork, stats, cache);
+    HotelApi.Map(app, rooms, UnitOfWork, stats, cache, notifications);
     app.Run($"http://localhost:{Environment.GetEnvironmentVariable("HOTEL_PORT") ?? "5080"}");
 }
 

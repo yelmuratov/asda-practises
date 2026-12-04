@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel booking API
-  version: 1.1.0
+  version: 1.2.0
   description: >-
     Search the free rooms for a stay, book a room, and cancel a reservation.
     Dates are half-open: checkOut is the day the guest leaves, and that night is not booked.
@@ -54,14 +54,15 @@ paths:
   /stats:
     get:
       operationId: getStats
-      summary: What the searches have cost since the app started
+      summary: What the searches and the confirmation emails have cost since the app started
       description: >-
-        Four counters for measuring the search (P08). They start at 0 when the app starts and count this
-        running app only; every instance has its own. databaseQueries counts every question the
-        reservation store sends to PostgreSQL.
+        Four counters for measuring the search (P08) and, since 1.2.0, five for the confirmation-email
+        queue (P10). They start at 0 when the app starts and count this running app only; every instance
+        has its own. databaseQueries counts every question the reservation store sends to PostgreSQL.
+        When the worker is idle, notificationsAccepted = notificationsCompleted + notificationsFailed + notificationsQueued.
       responses:
         "200":
-          description: The four counters.
+          description: The counters.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Stats" }
@@ -157,6 +158,11 @@ components:
         databaseQueries: { type: integer, minimum: 0, description: Questions the reservation store sent to PostgreSQL. }
         cacheHits: { type: integer, minimum: 0, description: Searches answered from a copy in Redis. }
         cacheMisses: { type: integer, minimum: 0, description: Searches that found no copy and asked PostgreSQL. }
+        notificationsAccepted: { type: integer, minimum: 0, description: Confirmation emails the queue took. }
+        notificationsRejected: { type: integer, minimum: 0, description: Confirmation emails the queue refused. The booking was still saved. }
+        notificationsCompleted: { type: integer, minimum: 0, description: Confirmation emails the worker has sent. }
+        notificationsFailed: { type: integer, minimum: 0, description: Confirmation emails the worker tried to send and could not. }
+        notificationsQueued: { type: integer, minimum: 0, description: Confirmation emails waiting right now. }
     Problem:
       type: object
       required: [title, status, detail]

@@ -1,3 +1,4 @@
+using HotelBooking.Notifications;
 using HotelBooking.Reservations;
 using HotelBooking.Rooms;
 
@@ -14,11 +15,20 @@ public class Stats
     public void AddCacheHit() => Interlocked.Increment(ref _cacheHits);
     public void AddCacheMiss() => Interlocked.Increment(ref _cacheMisses);
 
-    public object Answer() => new
-    {
-        searches = Interlocked.Read(ref _searches), databaseQueries = Interlocked.Read(ref _databaseQueries),
-        cacheHits = Interlocked.Read(ref _cacheHits), cacheMisses = Interlocked.Read(ref _cacheMisses),
-    };
+    // P10: with a confirmation queue, its five counters come after the four of P08.
+    public object Answer(NotificationCounts? notifications = null) => notifications is { } queue
+        ? new
+        {
+            searches = Interlocked.Read(ref _searches), databaseQueries = Interlocked.Read(ref _databaseQueries),
+            cacheHits = Interlocked.Read(ref _cacheHits), cacheMisses = Interlocked.Read(ref _cacheMisses),
+            notificationsAccepted = queue.Accepted, notificationsRejected = queue.Rejected,
+            notificationsCompleted = queue.Completed, notificationsFailed = queue.Failed, notificationsQueued = queue.Queued,
+        }
+        : new
+        {
+            searches = Interlocked.Read(ref _searches), databaseQueries = Interlocked.Read(ref _databaseQueries),
+            cacheHits = Interlocked.Read(ref _cacheHits), cacheMisses = Interlocked.Read(ref _cacheMisses),
+        };
 }
 
 // A decorator (P04 idea): keeps the same store promise as the store inside it, passes every call on,

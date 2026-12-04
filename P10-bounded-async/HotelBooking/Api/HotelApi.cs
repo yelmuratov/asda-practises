@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using HotelBooking.Notifications;
 using HotelBooking.Reservations;
 using HotelBooking.Rooms;
 
@@ -10,7 +11,7 @@ namespace HotelBooking.Api;
 public delegate IResult UnitOfWork(Func<BookingService, IResult> work);
 
 // The HTTP API: three endpoints that turn HTTP requests into BookingService calls and back, and
-// GET /stats with what the searches cost (P08).
+// GET /stats with what the searches cost (P08) and, when the app has one, the confirmation queue's counters (P10).
 // It lives outside the four modules and uses only their public contracts; Program.cs decides
 // which store the endpoints use, through the unit of work. Each endpoint reads the request,
 // checks only what BookingService cannot know (the shape of the request, whether the room
@@ -37,12 +38,13 @@ public static class HotelApi
         _ => Problem(400, "InvalidDates", "checkOut must be after checkIn."),
     };
 
-    public static void Map(WebApplication app, IReadOnlyList<Room> rooms, UnitOfWork unitOfWork, Stats stats, AvailabilityCache cache)
+    public static void Map(WebApplication app, IReadOnlyList<Room> rooms, UnitOfWork unitOfWork, Stats stats, AvailabilityCache cache,
+        ICountingNotificationSender? notifications = null)
     {
         // The contract itself, so a client can read it from the running app.
         app.MapGet("/openapi.yaml", () => Results.Text(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "openapi.yaml")), "application/yaml"));
 
-        app.MapGet("/stats", () => Results.Json(stats.Answer()));
+        app.MapGet("/stats", () => Results.Json(stats.Answer(notifications?.Counts())));
 
         app.MapGet("/rooms/availability", (string? checkIn, string? checkOut, string? limit, string? after) =>
         {

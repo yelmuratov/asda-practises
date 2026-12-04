@@ -5,10 +5,13 @@ namespace HotelBooking.Notifications.Internal;
 // P10: keeps the INotificationSender promise, so BookingService does not change, but only puts the
 // confirmation on a queue and returns. A background worker takes them off one at a time and gives
 // them to the real sender, after the guest already has their answer.
-public sealed class QueuedNotificationSender : INotificationSender
+// Step 3: it counts what it takes, refuses, sends and fails to send (GET /stats shows them).
+public sealed class QueuedNotificationSender : ICountingNotificationSender
 {
     private readonly INotificationSender _sender;
-    private readonly Channel<Confirmation> _queue = Channel.CreateUnbounded<Confirmation>(new UnboundedChannelOptions { SingleReader = true });
+    // Not SingleReader: that faster variant cannot say how many items it holds, and Counts needs it.
+    private readonly Channel<Confirmation> _queue = Channel.CreateUnbounded<Confirmation>();
+    private long _accepted, _rejected, _completed, _failed;
 
     public QueuedNotificationSender(INotificationSender sender)
     {
@@ -17,7 +20,14 @@ public sealed class QueuedNotificationSender : INotificationSender
     }
 
     // Takes a moment: the email itself is sent later by the worker.
-    public void SendConfirmation(Confirmation confirmation) => _queue.Writer.TryWrite(confirmation);
+    public void SendConfirmation(Confirmation confirmation)
+    {
+        if (_queue.Writer.TryWrite(confirmation)) Interlocked.Increment(ref _accepted);
+        else Interlocked.Increment(ref _rejected); // never, while the queue has no limit
+    }
+
+    public NotificationCounts Counts() => new(Interlocked.Read(ref _accepted), Interlocked.Read(ref _rejected),
+        Interlocked.Read(ref _completed), Interlocked.Read(ref _failed), _queue.Reader.Count);
 
     private async Task SendAll()
     {
@@ -26,10 +36,12 @@ public sealed class QueuedNotificationSender : INotificationSender
             try
             {
                 _sender.SendConfirmation(confirmation);
+                Interlocked.Increment(ref _completed);
             }
             catch (Exception)
             {
-                // Nobody is waiting for this email any more, so there is nobody to tell. Not counted yet.
+                // Nobody is waiting for this email any more, so the only place to report it is the counter.
+                Interlocked.Increment(ref _failed);
             }
         }
     }
