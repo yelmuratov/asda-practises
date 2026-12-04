@@ -46,6 +46,8 @@ void RunApi()
     var rooms = new PostgresRoomCatalog(app.Services.GetRequiredService<IDbContextFactory<RoomsDb>>()).All();
     var databases = app.Services.GetRequiredService<IDbContextFactory<ReservationsDb>>();
     var email = new EmailNotificationSender(double.Parse(Environment.GetEnvironmentVariable("HOTEL_EMAIL_SECONDS") ?? "0", CultureInfo.InvariantCulture));
+    // P10: the booking puts the confirmation on a queue and answers; a background worker sends it.
+    var notifications = new QueuedNotificationSender(email);
     var stats = new Stats();
     // Connect stops the app here if Redis is not running.
     var redis = ConnectionMultiplexer.Connect($"localhost:{Environment.GetEnvironmentVariable("HOTEL_REDIS_PORT") ?? "16379"}");
@@ -58,7 +60,7 @@ void RunApi()
     {
         using var db = databases.CreateDbContext();
         var store = new PostgresReservationStore(db, rooms);
-        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), email, slowStepMs));
+        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), notifications, slowStepMs));
         store.SaveChanges();
         return result;
     }

@@ -440,3 +440,7 @@ Run on 2026-12-04 at 17:21, on the unchanged copy of the P09 folder, with Postgr
 
 With a 1 s sender: one booking 1.17 s (18 ms with the instant sender), 30 bookings 30.4 s. Measurements in `queue-trace.md`. 19 green: nothing changed yet except the delay.
 
+## A background worker (Step 2)
+
+`Notifications/Internal/QueuedNotificationSender.cs` implements `INotificationSender`: `SendConfirmation` writes the confirmation into a `System.Threading.Channels` channel and returns; one worker (`Task.Run`) reads the channel and calls the real sender. The wiring wraps the email sender in it and gives that to `BookingService`, which did not change: the P04 contract is why. The queue has no limit yet. With the 1 s sender a booking answers in 36 ms. 19 green.
+
