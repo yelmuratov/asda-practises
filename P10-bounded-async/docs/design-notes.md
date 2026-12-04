@@ -470,3 +470,18 @@ Two tests in `NotificationQueueTests.cs`: `A_booking_does_not_wait_for_a_slow_em
 
 Checked on the running app: a polite stop with 7 queued took 8.1 s and sent all 11; with a dead mail server it gave up after 15.1 s and logged "not sent 11"; `kill -9` left 30 reservations and no trace of 8 emails. Test `Closing_sends_everything_that_was_accepted_first`: 22 green.
 
+## Six shapes for the email job (Step 7)
+
+The job: after a booking is saved, send one email that nobody waits for, with a limit on how much can pile up and a count of what is refused. I compared six ways to organise concurrent work against that.
+
+| Shape | What it would look like here | Fit |
+|---|---|---|
+| Bounded queue and worker pool | A channel of at most 10 confirmations; `HOTEL_WORKERS` workers take them off and send them. | **Chosen.** One kind of job, no shared state, order does not matter, and the bound gives backpressure in one line (`TryWrite` answers false). |
+| Actor | A mailbox and one worker per guest (or per room) that owns that guest's state, e.g. "never two emails to one guest at once". | Not needed: an email has no state to protect between messages. My single worker is an actor without state. Actor mailboxes are usually unbounded by default, which is the Step 3 problem again. |
+| Reactive pipeline | Bookings as a stream through operators: buffer, batch every 5 s, throttle to the provider's rate, with demand flowing back from the slow end. | Too much for one stage. Worth it if the provider charged per call (batching) or limited the rate. TPL Dataflow with `BoundedCapacity` is the .NET way, if it comes to that. |
+| Fork–join | Split one request into parts that run at the same time and wait for all of them, e.g. email and SMS together, or the search asking about R7 and R8 at once. | Wrong for this: the whole point is not to wait, and fork–join always waits for every part. It fits work inside one request, not work after it. |
+| Structured concurrency | Every task has an owner that cannot finish before its tasks finish or are cancelled; errors reach the owner. | I used the idea. In Steps 2–5 the worker was `_ = Task.Run(...)`: started and owned by nobody. Step 6 gave it an owner: `Close` completes the queue, waits for the workers up to a limit, then cancels them, and the app calls it before it exits. The owner is the app, not the request, because the email outlives the request on purpose. |
+| Software transactional memory | Shared values changed in memory transactions that retry on a conflict. | Nothing to use it on. The only shared memory is five counters that change one at a time (`Interlocked`). The values that must change together, a reservation and its rule, live in PostgreSQL, whose transactions already do this (P09). .NET has no STM in its standard library either. |
+
+What decided it: the job has no state, no order and one stage, and the only hard question is what happens when it cannot keep up. A bounded queue answers that question directly.
+
