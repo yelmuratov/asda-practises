@@ -48,7 +48,7 @@ p95 instead of the average: 199 fast searches and one 30-second search still ave
 | Artifact | `BookingService.Reserve` and the notification sender |
 | Response | Every valid booking is still Accepted and saved; the failed message is reported |
 | Measure | 0 lost bookings; every failed message is counted |
-| Checked in | P04 (R6 test `A_failed_confirmation_keeps_the_booking`, done) and P10 |
+| Checked in | P04 (R6 test `A_failed_confirmation_keeps_the_booking`, done) and P10: met for a slow or dead mail server. With every email taking 10 minutes, 30 bookings were all saved and answered in at most 236 ms; the 19 emails the full queue refused were counted (`notificationsRejected`) and reported (`notificationFailed: true`); a send that fails after the answer is counted (`notificationsFailed`, test `A_send_that_fails_after_the_answer_is_counted`). Not met: a killed process loses its queued emails without a count (outbox in P17), and a send that never returns is never counted as failed (needs a timeout). `queue-trace.md`, ADR-004 |
 
 ## S4 · Security: a guest sees only their own reservations
 

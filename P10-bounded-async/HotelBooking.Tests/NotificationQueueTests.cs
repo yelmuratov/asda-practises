@@ -74,4 +74,22 @@ public class NotificationQueueTests
             queue.SendConfirmation(new Confirmation("R111", "late@example.com", "R7", Night(1).CheckIn, Night(1).CheckOut)));
         Assert.Equal(1, queue.Counts().Rejected);
     }
+
+    // R6 behind the queue: the mail server is down, but by then the guest already has their answer, so
+    // the failure cannot reach them. It must still be counted (S3: every failed message is counted).
+    [Fact]
+    public void A_send_that_fails_after_the_answer_is_counted()
+    {
+        var store = new InMemoryReservationStore();
+        var queue = new QueuedNotificationSender(new FakeNotificationSender(fail: true), capacity: 10, workers: 1);
+        var service = new BookingService([R7, R8], store, queue);
+
+        var result = service.Reserve(new Guest("Maya", "maya@example.com"), R7, Night(1));
+        var counts = queue.Close(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("Accepted R101", result.ToString());
+        Assert.False(result.NotificationFailed); // the queue took it; the failure came later
+        Assert.Equal((1L, 0L, 1L), (counts.Accepted, counts.Completed, counts.Failed));
+        Assert.Equal(1, store.Count); // the booking stays
+    }
 }

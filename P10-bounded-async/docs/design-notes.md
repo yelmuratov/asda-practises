@@ -485,3 +485,31 @@ The job: after a booking is saved, send one email that nobody waits for, with a 
 
 What decided it: the job has no state, no order and one stage, and the only hard question is what happens when it cannot keep up. A bounded queue answers that question directly.
 
+## ADR-004 (Step 8)
+
+`adr-004-notification-concurrency.md`: the email goes after the answer through a bounded queue that refuses, counts and reports when full, and drains for at most 15 s on a polite stop. Rejected: sending in the request, no limit, waiting for space, dropping silently; the outbox is deferred to P17. Writing the consequences showed a gap: S3 says every failed message is counted, and no test covered a send that fails after the answer. I added `A_send_that_fails_after_the_answer_is_counted` (the existing failing fake behind the queue): 23 green, and with the failure counter removed exactly that test failed. With `Close` giving up at once instead of waiting, the drain test failed (sent 0 of 10, queued 10), and so did this one, which needs the drain. I also updated S3 in `quality-scenarios.md` (met for a slow or dead mail server; not for a killed process or a hung send) and R6 in `requirements.md` (where each kind of failure is reported).
+
+## After
+
+Run on 2026-12-04 at 17:33:
+- Checks: 23 passed, 0 failed (9 behaviour, 3 architecture, 7 API, 4 queue). Five runs in a row, all green.
+- `--demo` prints the same nine lines as Before; `--race` prints "Only one guest has R7."
+- One booking with a 1 s mail server: 36 ms (was 1.17 s). 30 bookings: 0.4 s (was 30.4 s).
+- A burst of 30 into a queue of 10: 30 saved, 11 emails sent, 19 refused, counted and reported.
+
+## Check and hand-over
+
+Checked on 2026-12-04 against the P10 checklist:
+
+- [x] Checks: 23 green.
+- [x] The booking no longer waits for the email: 36 ms with a 1 s sender, measured with curl.
+- [x] The queue has a bound (10) and the burst shows it: queued never above 10.
+- [x] A full queue refuses at once, counts it and tells the guest: 19 rejected, 19 `notificationFailed: true`, 0 bookings lost.
+- [x] `GET /stats` shows accepted, rejected, completed, failed and queued; `openapi.yaml` is 1.2.0.
+- [x] A polite stop drains the queue (11 of 11 sent) and gives up after 15 s with a dead mail server ("not sent 11").
+- [x] `kill -9` described as it is: 8 emails lost without a trace, 30 reservations kept.
+- [x] `docs/queue-trace.md`: my measurements for every step.
+- [x] `docs/adr-004-notification-concurrency.md`: decision, rejected alternatives with costs, consequences, revisit when.
+
+PostgreSQL and Redis are stopped with `docker compose down` (without `-v`), so P11 starts from this data. The folder is pushed to GitHub.
+
