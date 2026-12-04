@@ -70,6 +70,17 @@ void RunApi()
     }
 
     HotelApi.Map(app, rooms, UnitOfWork, stats, cache, notifications);
+
+    // P10 Step 6: when the app is asked to stop (Ctrl+C, SIGTERM, a deploy), send what is still queued
+    // first, for at most 15 s: a full queue of 10 at 1 s an email fits. ApplicationStopped comes after
+    // the last request has finished, so no new confirmation arrives while the queue drains.
+    app.Lifetime.ApplicationStopped.Register(() =>
+    {
+        Console.WriteLine($"Stopping: {notifications.Counts().Queued} confirmation(s) still queued; sending them for at most 15 s...");
+        var counts = notifications.Close(TimeSpan.FromSeconds(15));
+        Console.WriteLine($"Confirmation queue closed: accepted {counts.Accepted}, sent {counts.Completed}, failed {counts.Failed}, " +
+            $"not sent {counts.Accepted - counts.Completed - counts.Failed}.");
+    });
     app.Run($"http://localhost:{Environment.GetEnvironmentVariable("HOTEL_PORT") ?? "5080"}");
 }
 

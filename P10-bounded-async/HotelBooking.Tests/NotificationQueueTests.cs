@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using HotelBooking.Notifications;
 using HotelBooking.Notifications.Internal;
 using HotelBooking.Reservations;
 using HotelBooking.Reservations.Internal;
@@ -54,5 +55,23 @@ public class NotificationQueueTests
         Assert.True(counts.Queued <= 10, "the queue never holds more than its bound");
         // The worker may be part-way through one email: taken off the queue, not finished yet.
         Assert.InRange(counts.Accepted - counts.Completed - counts.Failed - counts.Queued, 0, 1);
+    }
+
+    // A polite stop owes nobody an email: Close sends everything accepted, then refuses new ones.
+    [Fact]
+    public void Closing_sends_everything_that_was_accepted_first()
+    {
+        var email = new EmailNotificationSender(sendSeconds: 0.02);
+        var queue = new QueuedNotificationSender(email, capacity: 10, workers: 1);
+        for (var number = 0; number < 10; number++)
+            queue.SendConfirmation(new Confirmation($"R{101 + number}", $"guest{number}@example.com", "R7", Night(1).CheckIn, Night(1).CheckOut));
+
+        var counts = queue.Close(TimeSpan.FromSeconds(5));
+
+        Assert.Equal((10, 10, 0L, 0), (counts.Accepted, counts.Completed, counts.Failed, counts.Queued));
+        Assert.Equal(10, email.Sent);
+        Assert.Throws<InvalidOperationException>(() =>
+            queue.SendConfirmation(new Confirmation("R111", "late@example.com", "R7", Night(1).CheckIn, Night(1).CheckOut)));
+        Assert.Equal(1, queue.Counts().Rejected);
     }
 }

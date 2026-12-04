@@ -464,3 +464,9 @@ The burst against the bound: 30 bookings saved, 11 confirmations accepted, 19 re
 
 Two tests in `NotificationQueueTests.cs`: `A_booking_does_not_wait_for_a_slow_email` (under 500 ms with a 1 s sender, email not sent yet) and `A_burst_bigger_than_the_bound_is_refused_counted_and_reported` (checks what the bound promises, not an exact split, plus that every refusal reached its guest). 21 green. With the sender called directly inside `SendConfirmation` again, both failed ("the booking took 1000 ms"); put back, 21 green.
 
+## Stopping the app (Step 6)
+
+`Close(drainLimit)` completes the channel (new confirmations are refused and reported), waits for the workers up to the limit, then cancels them and returns the counts. The wiring calls it from `ApplicationStopped` with 15 s and prints what was sent and not sent. I chose `ApplicationStopped` rather than `ApplicationStopping` because it comes after the last request has finished, so nothing new arrives while the queue drains. 15 s is the bound times the send time plus a margin: longer would let a dead mail server hang every deploy.
+
+Checked on the running app: a polite stop with 7 queued took 8.1 s and sent all 11; with a dead mail server it gave up after 15.1 s and logged "not sent 11"; `kill -9` left 30 reservations and no trace of 8 emails. Test `Closing_sends_everything_that_was_accepted_first`: 22 green.
+

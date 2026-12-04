@@ -112,3 +112,48 @@ Total: 0.4 s
 ```
 
 Every booking was saved (30 Confirmed rows for April 2027) and answered in under a quarter of a second, and the 19 refused emails were counted and reported to their guests. That is what S3 asks for. What it does not yet cover: the 11 accepted emails wait behind a server that never answers, and nothing turns a hung send into a counted failure. A real sender needs a timeout for that.
+
+## What stopping the app does
+
+The queue is in the app's memory, so what happens to it when the app stops is a decision. `QueuedNotificationSender.Close(drainLimit)` stops taking confirmations (from then on each is refused and reported like a full queue), lets the worker send what is queued for at most `drainLimit`, and then gives the rest up and says how many. The wiring calls it with 15 s when the app has stopped serving requests: a full queue of 10 at 1 s an email fits in that.
+
+**A polite stop** (SIGTERM, the same as Ctrl+C or a normal deploy), 3 s after a burst (May 2027):
+
+```text
+just before the stop: {"notificationsAccepted":11,"notificationsRejected":19,"notificationsCompleted":3,"notificationsFailed":0,"notificationsQueued":7}
+      Application is shutting down...
+Stopping: 7 confirmation(s) still queued; sending them for at most 15 s...
+Confirmation queue closed: accepted 11, sent 11, failed 0, not sent 0.
+```
+
+The stop took 8.1 s, and nobody was owed an email.
+
+**A polite stop while the mail server is not answering** (10 minutes an email, June 2027):
+
+```text
+Stopping: 10 confirmation(s) still queued; sending them for at most 15 s...
+Confirmation queue closed: accepted 11, sent 0, failed 0, not sent 11.
+```
+
+The stop took 15.1 s and then went ahead. Without the limit it would have waited for the mail server and the deploy would have hung. The 11 unsent emails are lost, but the log says so.
+
+**`kill -9`** 3 s after a burst (July 2027):
+
+```text
+just before kill -9: {"notificationsAccepted":11,"notificationsRejected":19,"notificationsCompleted":3,"notificationsFailed":0,"notificationsQueued":7}
+lines from the queue in the log: 0
+30 Confirmed reservations in July 2027
+```
+
+Just before the kill the counters still balanced: 11 accepted = 3 sent + 7 queued + 1 in flight. Nothing had been lost yet. It was lost the moment the process died, and at that moment no counter changed, no line was written, and the counters themselves were gone with the process. Eight guests have a room and will never get the email, and nothing anywhere says so.
+
+## What this design still loses
+
+| Case | What happens to the queued emails |
+|---|---|
+| Ctrl+C, SIGTERM, a normal deploy | Sent before the app stops, for up to 15 s. Nobody is owed an email. |
+| A polite stop while the mail server is down | Given up after 15 s; the log says how many. |
+| `kill -9`, a crashed container, a power cut | Gone, with no record at all. The reservations are safe in PostgreSQL; the emails were only in memory. |
+| A send that hangs for ever | Stuck in flight until the app stops; no counter calls it failed. A real sender needs a timeout. |
+
+The cause is that the reservation is durable and its email is not. The fix is to save the email job in PostgreSQL in the same transaction as the reservation, so the two are kept or lost together and a worker sends it from the table: the transactional outbox (P17). Until then the bound, the counters and the shutdown line make most losses visible, and the one they cannot see is a killed process.
