@@ -763,3 +763,11 @@ One thing I noticed: the 201 handler queues the confirmation email and invalidat
 
 Three runs: one after the other 3.3–3.6 ms at the median, two-phase commit 8.1–8.7 ms: 4.8–5.1 ms more, about 2.4 times. That is five waits for the disk instead of two. The bigger cost is that both databases hold their locks for the whole exchange (`two-phase-cost.md`). Afterwards nothing was left prepared and no scratch table was left.
 
+## Kill the coordinator between the phases (Step 5)
+
+`HOTEL_CRASH_BETWEEN_PHASES=1` makes `BetweenPhases` (in `Program.cs`, handed to `TwoPhaseCommit`) print the two names and kill the process, after the decision and before phase two.
+- Maya booked R7 12–14 April 2028. curl got "Empty reply from server". booking-R376 and payment-R376 were prepared, and the notebook said R376 commit. Her balance still showed 428.00.
+- App restarted normally. Omar's overlapping booking waited on the hotel promise, and Maya's next booking waited on her own account row in payments. Both were blocked by `{0}`; there were six locks without a pid on the hotel database and four on payments.
+- I kept the default 30 s statement timeout. The sheet's app switches it off, so a guest waits until somebody finishes the promise. With 30 s each guest gets an answer and the app gets its connection back. Neither frees the room or the money: Omar got 500 and Maya 503, both at 30 s, and both promises were still there. Maya's 503 says the payments database "did not answer", which is wrong here: it was a lock wait. A 503 that names the stuck promise would need a lock timeout on the deposit, kept apart from "not answering".
+- Omar tried again. I read `decisions` (R376 commit) and ran `COMMIT PREPARED` on the hotel, and 0.15 s later his request answered 409. Then `COMMIT PREPARED` on payments: Maya 356.00, nothing prepared on either side.
+

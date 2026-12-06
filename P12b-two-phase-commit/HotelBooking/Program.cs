@@ -12,7 +12,10 @@
 //   HOTEL_QUEUE_CAPACITY=10, HOTEL_WORKERS=1   the confirmation queue's limit and its workers (these are the defaults)
 // P11: POST /reservations accepts an Idempotency-Key header (ADR-005); keys older than 24 hours are deleted hourly.
 // P12: reads that may be a moment old go to the replica on 15433 (HOTEL_REPLICA_PORT).
-// P12b: a booking takes its deposit in the payments database on 15434 (HOTEL_PAYMENTS_PORT).
+// P12b: a booking takes its deposit in the payments database on 15434 (HOTEL_PAYMENTS_PORT), and the two
+// commit together with two-phase commit (ADR-007). For the Step 5 experiment only:
+//   HOTEL_CRASH_BETWEEN_PHASES=1   the app kills itself after a decision is written, before either database is told
+using System.Diagnostics;
 using System.Globalization;
 using HotelBooking.Api;
 using HotelBooking.Notifications.Internal;
@@ -68,7 +71,19 @@ void RunApi()
     // connection, so a database that was restarted is simply connected to afresh.
     var hotelFinishing = NpgsqlDataSource.Create($"{connection};Pooling=false");
     var paymentsFinishing = NpgsqlDataSource.Create(paymentsConnection);
-    var coordinator = new TwoPhaseCommit(new PostgresDecisionLog(hotelFinishing));
+    var coordinator = new TwoPhaseCommit(new PostgresDecisionLog(hotelFinishing), BetweenPhases);
+
+    // P12b Step 5: the coordinator dies after the decision is written and before anybody is told. Kill
+    // stops the process at once, the way a crash does: nothing unwinds and nothing more is sent, so both
+    // databases just see their connections disappear.
+    static void BetweenPhases(string transaction)
+    {
+        if (Environment.GetEnvironmentVariable("HOTEL_CRASH_BETWEEN_PHASES") != "1") return;
+        Console.WriteLine($"HOTEL_CRASH_BETWEEN_PHASES: booking-{transaction} and payment-{transaction} are prepared "
+            + "and the decision is written; stopping before either database is told.");
+        Console.Out.Flush();
+        Process.GetCurrentProcess().Kill();
+    }
     var email = new EmailNotificationSender(double.Parse(Environment.GetEnvironmentVariable("HOTEL_EMAIL_SECONDS") ?? "0", CultureInfo.InvariantCulture));
     // P10: the booking puts the confirmation on a queue and answers; a background worker sends it.
     // The queue holds at most 10 (HOTEL_QUEUE_CAPACITY); when it is full a confirmation is refused and counted.

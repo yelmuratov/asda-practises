@@ -106,3 +106,67 @@ Every answer of a booking, and what it leaves:
 | 503 NotBooked, payments not answering | nothing | nothing |
 | 503 NotBooked, a database could not promise | a decisions row: abort; the booking's promise undone | nothing |
 | 500, the decision could not be written | the booking, still prepared | the payment, still prepared: finish both by hand (Step 5) |
+
+## The coordinator dies between the phases (Step 5)
+
+I started the app with `HOTEL_CRASH_BETWEEN_PHASES=1`, which kills the process right after the decision is written, before either database is told. Maya booked R7 for 12–14 April 2028:
+
+```text
+curl: (52) Empty reply from server
+app, its last line: HOTEL_CRASH_BETWEEN_PHASES: booking-R376 and payment-R376 are prepared and the decision is written; stopping before either database is told.
+hotel:    pg_prepared_xacts: booking-R376;  decisions: R376 commit;  Maya's April booking visible: 0
+payments: pg_prepared_xacts: payment-R376;  Maya's balance: 428.00
+```
+
+Maya does not know whether she has a room. Both databases are healthy, and neither may finish on its own. The hotel database may not commit, because for all it knows payments said no. It may not undo, because it promised and payments may already have been told to commit. So both wait, and the 72 is neither taken nor free.
+
+**Who waits.** I started the app again, normally. Omar booked R7 for 13–15 April (the 13th is Maya's), and at the same moment Maya booked R8 for 20–22 April, which needs her account row again:
+
+```text
+-- hotel: who is waiting, and on what?
+ pid | state  | wait_event_type |  wait_event   | blocked_by | query
+ 201 | active | Lock            | transactionid | {0}        | INSERT INTO reservations ...
+-- payments
+ 1147 | Lock  | transactionid   | {0}           | UPDATE accounts SET balance = balance - ...
+```
+
+`{0}` is no process at all: a promise. The locks that no session holds (`pg_locks WHERE pid IS NULL`):
+
+| Hotel database | Payments database |
+|---|---|
+| reservations: RowExclusiveLock and AccessShareLock | accounts: RowExclusiveLock |
+| reservations_pkey, reservations_no_overlap: AccessShareLock | accounts_pkey: RowExclusiveLock |
+| reservation_ids: RowExclusiveLock | payments: RowExclusiveLock |
+| transactionid: ExclusiveLock | transactionid: ExclusiveLock |
+
+Omar's pre-check found no committed booking and inserted. The overlap rule then found Maya's promised row and had to know how it ends. Maya's second booking waited for her own account row.
+
+Both gave up after 30 s, the default statement timeout, which I kept on both databases:
+
+```text
+Omar:  [500 in 30.17 s]   app log: InvalidOperationException ... ---> System.TimeoutException: Timeout during reading attempt
+Maya:  {"title":"NotBooked","status":503,"detail":"The payments database did not answer, so nothing was booked."}  [503 in 30.12 s]
+-- afterwards: hotel booking-R376, payments payment-R376: still prepared
+```
+
+The timeout gave each guest an answer and freed the app's connection. It freed neither the room nor the money. Omar got a bare 500 for what is really "this room is in an unfinished booking". Maya's 503 detail is not even true: the payments database did answer; her statement was waiting on her own stuck promise.
+
+**Finishing it.** Omar tried again. While his request waited, I read the notebook and finished both the way it says:
+
+| The decisions table says | On both databases | Why |
+|---|---|---|
+| commit | `COMMIT PREPARED` | the app decided before it died; one database may already have been told |
+| no row for that reservation | `ROLLBACK PREPARED` | the decision is always written first, so nobody can have been told to commit |
+| abort | `ROLLBACK PREPARED` | the app decided to undo it |
+
+```text
+10:21:21.272 Omar books R7 13-15 Apr 2028 again
+SELECT reservation_id, decision FROM decisions WHERE reservation_id = 'R376';   R376 | commit
+10:21:23.416 COMMIT PREPARED 'booking-R376';            -- hotel
+10:21:23.561 Omar: {"title":"Unavailable","status":409,...}  [409 in 2.28 s]
+             COMMIT PREPARED 'payment-R376';            -- payments
+hotel:    R376 Maya R7 2028-04-12..14 Confirmed; still prepared 0
+payments: payment R376 72.00; Maya 356.00, Omar 392.00 (unchanged); still prepared 0
+```
+
+Omar's waiting INSERT learned how the promise ended 0.15 s after the hotel database was told, and got the honest answer, 409. This is what a recovery job does: list every promise, look up its decision, finish it that way. My app does not do it by itself on start-up; ADR-007 says who watches.
