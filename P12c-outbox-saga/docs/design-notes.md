@@ -885,3 +885,7 @@ Checks: 47 green (40 + 4 version tests + 3 API tests). Writing a clash over the 
 
 Live (`clash-report.md`): on R384, late checkout 200 {"A":1}, early check-in 409 VersionStale, the tablet's extra bed 409 EditClash with both kept. Then the tablet's synced edit {"A":1,"B":1} was stored as {"A":2,"B":1}.
 
+## ADR-008 (Step 6)
+
+If the hotel could keep its own money, I would move the booking and its deposit back inside one database. A guest's account would be a table next to the reservations, and the booking would be one transaction: no saga, no Pending, no refunds and no in-tray.
+

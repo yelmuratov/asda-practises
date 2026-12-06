@@ -1,6 +1,6 @@
 # ADR-007: A booking and its deposit commit together, with two-phase commit
 
-Status: Accepted, 6 December 2026. Builds on ADR-003 (booking concurrency), ADR-005 (safe retry) and ADR-006 (read replica).
+Status: Superseded by ADR-008 (P12c, 6 December 2026): the money moved to a card company, which does not take part in two-phase commit. Was Accepted, 6 December 2026. Builds on ADR-003 (booking concurrency), ADR-005 (safe retry) and ADR-006 (read replica).
 
 ## Context
 
