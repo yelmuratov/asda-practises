@@ -135,3 +135,28 @@ The key `k-7f3a` already stands for R355 (Maya, R7, 12–14 October 2027). The s
 ```
 
 The hash stored with the key (Maya, R7, the dates) differs from this request's hash (Maya, R8, the same dates), so this is not a retry. The server had two worse options. It could answer R355, and the guest who asked for R8 would be told she has R7. Or it could book R8 under a key that already means R7, and then nobody could say what the key means. A 422 with its own title tells the client's developer exactly what is wrong. Nothing was booked, and the key still names R355.
+
+## A phone that retries
+
+`tools/retry-booking.cs` plays Maya's phone in a tunnel. It makes one key when she presses Book, waits 0.5 s for each answer, and retries with the app's `Retry.WithBackoff`, always with the same key, until it has an answer or 10 s have passed. The app runs with `HOTEL_SLOW_STEP=1`, so every booking takes longer than the phone waits:
+
+```text
+Maya books R7 from 2027-11-12 for two nights, Idempotency-Key k-d53f8033; the phone waits 0.5 s for an answer.
+attempt 1 sent at 0.01 s: no answer by 0.57 s
+  waiting 69 ms (random, up to the ceiling)
+attempt 2 sent at 0.64 s: no answer by 1.14 s
+  waiting 139 ms (random, up to the ceiling)
+attempt 3 sent at 1.28 s: 201 at 1.56 s {"id":"R360","status":"Confirmed","notificationFailed":false}
+Answered after 3 attempt(s), 1.56 s.
+
+  id  | guest_name | room |  check_in  | check_out  |    key
+------+------------+------+------------+------------+------------
+ R360 | Maya       | R7   | 2027-11-12 | 2027-11-14 | k-d53f8033
+(1 row)
+```
+
+The first attempt was still booking when the phone gave up; the server finished it anyway. Attempts 2 and 3 each waited behind the key, and the third got R360. One reservation, three requests, and the phone never needed to know which attempt the server acted on. The P10 app would have answered the third attempt with 409.
+
+The waits were 69 ms (ceiling 100) and 139 ms (ceiling 200): random, so a thousand phones that lost their answers at the same moment do not come back at the same moment.
+
+There are now two retry layers, and I checked that they do not multiply. The client retries a whole request. The server retries one deadlocked INSERT once, inside a request (Step 3). Nothing else retries: `HttpClient` does not by default, and EF Core's execution strategy here does not retry. So one attempt is at most two INSERTs, never 3 × 3.

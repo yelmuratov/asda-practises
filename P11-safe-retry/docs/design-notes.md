@@ -555,3 +555,15 @@ When the key was seen before but the stored hash differs from this request's has
 
 `docs/openapi.yaml` is 1.3.0: the optional `Idempotency-Key` header (1–100 characters, kept 24 hours), the replay described under 201, `InvalidRequest` for a bad key under 400, and the new 422. A client that sends no header sees no change. The md5 hash is for catching a client's mistake, not for security, so md5 is enough.
 
+## Retrying without a storm (Step 6)
+
+`Api/Retry.cs`: `WithBackoff` retries with a ceiling of 100 ms doubled up to 3200 ms. Each wait is random from 0 to the ceiling (full jitter). It stops when the next wait would end after the deadline, measured on a `Stopwatch` started before the first attempt, so slow attempts use up the deadline too. My addition is `retryOn`: only failures that might succeed next time are retried. A 400 or a 422 would be wrong again, in larger numbers.
+
+`RetryTests.cs` has two tests with a fake clock:
+- the deadline: 4 attempts and 700 ms of waiting in 1000 ms; with 300 ms attempts, 3 attempts and 300 ms;
+- the filter: a wrong request gets 1 attempt, and two timeouts then an answer return the answer after 100 + 200 ms.
+
+27 green. Broken on purpose: with the deadline counting only the waits, the first test got 4 attempts instead of 3; with the filter removed, the second retried the "422" until the deadline. Put back, 27 green.
+
+`tools/retry-booking.cs` uses the helper for real, as a phone that waits 0.5 s against an app that needs 1 s: two attempts with no answer, waits of 69 and 139 ms, and the third attempt got R360, one reservation (`retry-trace.md`).
+
