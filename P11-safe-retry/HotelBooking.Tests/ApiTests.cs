@@ -45,7 +45,8 @@ public class ApiTests
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         var app = builder.Build();
-        HotelApi.Map(app, Rooms, work => work(service), stats, new AvailabilityCache(new InMemoryKeyValueStore())); // a list in memory has nothing to save at the end of a request
+        var keys = new InMemoryIdempotencyStore(); // one for the whole test, as one table serves the whole app
+        HotelApi.Map(app, Rooms, work => work(service, keys), stats, new AvailabilityCache(new InMemoryKeyValueStore())); // a list in memory has nothing to save at the end of a request
         await app.StartAsync();
         return (app.GetTestClient(), store);
     }

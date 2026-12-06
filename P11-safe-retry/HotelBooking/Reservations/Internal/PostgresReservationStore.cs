@@ -17,32 +17,47 @@ public class ReservationRow
     public required string Status { get; set; }
 }
 
-// The table the Reservations module owns.
+// The tables the Reservations module owns: the reservations and, since P11, the idempotency keys.
 public class ReservationsDb(DbContextOptions<ReservationsDb> options) : DbContext(options)
 {
     public DbSet<ReservationRow> Reservations => Set<ReservationRow>();
+    public DbSet<IdempotencyKeyRow> IdempotencyKeys => Set<IdempotencyKeyRow>();
 
-    protected override void OnModelCreating(ModelBuilder model) => model.Entity<ReservationRow>(table =>
+    protected override void OnModelCreating(ModelBuilder model)
     {
-        table.ToTable("reservations");
-        table.Property(row => row.Id).HasColumnName("id");
-        table.Property(row => row.GuestName).HasColumnName("guest_name");
-        table.Property(row => row.GuestEmail).HasColumnName("guest_email");
-        table.Property(row => row.Room).HasColumnName("room");
-        table.Property(row => row.CheckIn).HasColumnName("check_in");
-        table.Property(row => row.CheckOut).HasColumnName("check_out");
-        table.Property(row => row.Status).HasColumnName("status");
-    });
+        model.Entity<ReservationRow>(table =>
+        {
+            table.ToTable("reservations");
+            table.Property(row => row.Id).HasColumnName("id");
+            table.Property(row => row.GuestName).HasColumnName("guest_name");
+            table.Property(row => row.GuestEmail).HasColumnName("guest_email");
+            table.Property(row => row.Room).HasColumnName("room");
+            table.Property(row => row.CheckIn).HasColumnName("check_in");
+            table.Property(row => row.CheckOut).HasColumnName("check_out");
+            table.Property(row => row.Status).HasColumnName("status");
+        });
+        model.Entity<IdempotencyKeyRow>(table =>
+        {
+            table.ToTable("idempotency_keys");
+            table.HasKey(row => row.Key);
+            table.Property(row => row.Key).HasColumnName("key");
+            table.Property(row => row.RequestHash).HasColumnName("request_hash");
+            table.Property(row => row.ReservationId).HasColumnName("reservation_id");
+            table.Property(row => row.NotificationFailed).HasColumnName("notification_failed");
+        });
+    }
 }
 
 // Keeps the store promise with PostgreSQL. Program.cs creates one per request (a unit of work):
 // it remembers the reservations it hands out, and SaveChanges writes what changed at the end.
 // P09: the overlap promise of Save is kept by the exclusion constraint in db/init.sql.
+// P11: the request runs in one transaction, which the idempotency keys share through the same DbContext.
 public class PostgresReservationStore(ReservationsDb db, IReadOnlyList<Room> rooms) : IReservationStore
 {
     // SQLSTATE 23P01 means "a row conflicts with an exclusion constraint"; the name says which one.
     private const string ExclusionViolation = "23P01";
     private const string NoOverlapConstraint = "reservations_no_overlap";
+    private const string Deadlock = "40P01";
 
     private readonly List<(ReservationRow Row, Reservation Reservation)> loaded = [];
 
@@ -66,16 +81,37 @@ public class PostgresReservationStore(ReservationsDb db, IReadOnlyList<Room> roo
             Room = reservation.Room.Number, CheckIn = reservation.Stay.CheckIn, CheckOut = reservation.Stay.CheckOut,
             Status = reservation.Status.ToString(),
         });
-        try
+        for (var attempt = 1; ; attempt++)
         {
-            db.SaveChanges(); // INSERT now: the constraint answers here, not at the end of the request
+            try
+            {
+                // INSERT now: the constraint answers here, not at the end of the request. Inside the request's
+                // transaction EF Core sets a savepoint first, so a refused INSERT undoes only itself.
+                db.SaveChanges();
+                return;
+            }
+            catch (DbUpdateException error) when (IsOverlapRefusal(error))
+            {
+                // Forget the refused row, or the SaveChanges at the end of the request would send it again.
+                entry.State = EntityState.Detached;
+                throw new OverlapRejectedException($"{reservation.Room.Number} already has a confirmed reservation for these nights.");
+            }
+            catch (Exception error) when (attempt == 1 && HasSqlState(error, Deadlock))
+            {
+                // P11: two INSERTs for the same room and nights at the same instant each wait for the other
+                // while checking the exclusion constraint, and PostgreSQL ends the deadlock by failing one of
+                // them (seen in P11 Step 3: a 500 instead of a 409). The other has gone ahead, so asking once
+                // more waits for it to finish and then gets the ordinary answer: 23P01, the room is taken.
+            }
         }
-        catch (DbUpdateException error) when (IsOverlapRefusal(error))
-        {
-            // Forget the refused row, or the SaveChanges at the end of the request would send it again.
-            entry.State = EntityState.Detached;
-            throw new OverlapRejectedException($"{reservation.Room.Number} already has a confirmed reservation for these nights.");
-        }
+    }
+
+    // EF Core wraps an error PostgreSQL calls transient (a deadlock is one) in one more exception, so look down the chain.
+    private static bool HasSqlState(Exception? error, string sqlState)
+    {
+        for (; error is not null; error = error.InnerException)
+            if (error is PostgresException postgres && postgres.SqlState == sqlState) return true;
+        return false;
     }
 
     // Only this one refusal means "the room is taken". A duplicate id (23505) or any other error is a real

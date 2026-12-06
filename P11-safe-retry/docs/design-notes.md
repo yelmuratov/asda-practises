@@ -533,3 +533,13 @@ Test `The_same_key_twice_makes_one_booking_and_returns_the_same_id` sends Maya's
 
 I did not run `docker compose down -v`: it deletes the volume every practice folder shares, with all the data from P07–P10. I ran the `CREATE TABLE` on the running database by hand, as P09 did for its constraint. A throwaway container from the same `postgres:18-alpine` image, started with only `db/init.sql`, has the three tables, and it refused a key pointing at R999, which does not exist. Nothing uses the table yet: 23 passed, and the Step 1 test still fails.
 
+## Claiming the key (Step 3)
+
+- `IIdempotencyStore` and `KeyClaim` are in the Reservations module's public contract. There are two stores: `InMemoryIdempotencyStore` (a dictionary under one lock, for the tests) and `PostgresIdempotencyStore` (on the same `ReservationsDb`, so on the same transaction).
+- `UnitOfWork` hands each request both stores. In `Program.cs` it opens one transaction and commits unless the answer is an error (400 or more). A search's 200 has no status set, so "not an error" is the test, not "2xx". An exception rolls back when the transaction is disposed.
+- `POST /reservations` reads `Idempotency-Key`. Without it the endpoint is exactly P10's. With it, the endpoint claims the key, books, then stores the id and `notificationFailed` under the key, or releases the key if the booking was refused. A key that is empty or over 100 characters is a 400: it is a primary key, and a client should not be able to store a megabyte in it.
+- The hash is md5 of `guestName|guestEmail|room|checkIn|checkOut`. It holds nothing that changes between attempts.
+- The Step 1 test now fails on "key already claimed" instead of on a 409. On the real app a retry is a 500 on 23505 (`retry-trace.md`).
+
+Before the transaction went in I found a deadlock left from P09: two INSERTs for one room at exactly the same moment wait for each other inside the exclusion constraint, and one of them got a 500 instead of a 409. `PostgresReservationStore.Save` now retries a deadlocked INSERT once. It finds `40P01` anywhere in the exception chain, because EF Core wraps errors it considers transient. Eight simultaneous pairs: 6 deadlocks, 8 × 201 and 8 × 409, no 500. 23 passed, 1 failed (the Step 1 test).
+

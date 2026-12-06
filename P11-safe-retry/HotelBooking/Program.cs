@@ -60,12 +60,19 @@ void RunApi()
     var slowStepMs = int.Parse(Environment.GetEnvironmentVariable("HOTEL_SLOW_STEP") ?? "0") * 1000;
 
     // One request: a fresh store over its own DbContext, counted for GET /stats; save what changed at the end.
-    IResult UnitOfWork(Func<BookingService, IResult> work)
+    // P11: all of it in one transaction, shared by the reservations and the idempotency keys, committed
+    // only when the answer is not an error. A refused booking leaves no key behind, and a crash midway
+    // leaves neither the key nor the booking. An exception rolls back too (the transaction is disposed).
+    IResult UnitOfWork(Func<BookingService, IIdempotencyStore, IResult> work)
     {
         using var db = databases.CreateDbContext();
+        using var transaction = db.Database.BeginTransaction();
         var store = new PostgresReservationStore(db, rooms);
-        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), notifications, slowStepMs));
+        var keys = new PostgresIdempotencyStore(db);
+        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), notifications, slowStepMs), keys);
         store.SaveChanges();
+        if (result is IStatusCodeHttpResult { StatusCode: >= 400 }) transaction.Rollback();
+        else transaction.Commit(); // a search answers 200 with no status set, so "not an error" is the test
         return result;
     }
 

@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using HotelBooking.Notifications;
@@ -7,8 +9,9 @@ using HotelBooking.Rooms;
 
 namespace HotelBooking.Api;
 
-// Runs one request's work with a BookingService, then saves whatever changed (the unit of work).
-public delegate IResult UnitOfWork(Func<BookingService, IResult> work);
+// Runs one request's work with a BookingService and the idempotency keys, then saves whatever changed
+// (the unit of work). P11: in one transaction, committed only when the answer is not an error.
+public delegate IResult UnitOfWork(Func<BookingService, IIdempotencyStore, IResult> work);
 
 // The HTTP API: three endpoints that turn HTTP requests into BookingService calls and back, and
 // GET /stats with what the searches cost (P08) and, when the app has one, the confirmation queue's counters (P10).
@@ -25,6 +28,11 @@ public static class HotelApi
     // Problem details (RFC 9457): every error has the same three keys; clients compare the title.
     private static IResult Problem(int status, string title, string detail) =>
         Results.Json(new { title, status, detail }, contentType: "application/problem+json", statusCode: status);
+
+    // P11: what a booking request asks for, as md5 of its five fields joined with |. Nothing that changes
+    // between attempts (a time, an attempt number) is in it, so every retry of one booking has the same hash.
+    private static string RequestHash(params string[] fields) =>
+        Convert.ToHexStringLower(MD5.HashData(Encoding.UTF8.GetBytes(string.Join('|', fields))));
 
     // A date written exactly like 2026-11-12, otherwise null.
     private static DateOnly? ParseDate(string? text) =>
@@ -66,7 +74,7 @@ public static class HotelApi
                 return Page(rooms.Where(room => numbers.Contains(room.Number))); // no unit of work, no database
             }
             stats.AddCacheMiss();
-            return unitOfWork(service =>
+            return unitOfWork((service, _) =>
             {
                 var free = service.FindFreeRooms(stay);
                 cache.Set(key, string.Join(",", free.Select(room => room.Number).Order(StringComparer.Ordinal)));
@@ -107,9 +115,27 @@ public static class HotelApi
             if (ParseDate(Text("checkIn")) is not { } start || ParseDate(Text("checkOut")) is not { } end) return Problem(400, "InvalidDates", DateDetail);
             if (rooms.FirstOrDefault(room => room.Number == Text("room")) is not { } room) return Problem(400, "UnknownRoom", $"There is no room {Text("room")}.");
 
+            // P11: a client may send Idempotency-Key, made once per booking and repeated on every attempt.
+            // Without it the endpoint behaves exactly as in P10.
+            var key = request.Headers["Idempotency-Key"].FirstOrDefault();
+            if (key is { Length: 0 or > 100 }) return Problem(400, "InvalidRequest", "Idempotency-Key must be 1 to 100 characters.");
+            var hash = RequestHash(Text("guestName")!, Text("guestEmail")!, Text("room")!, Text("checkIn")!, Text("checkOut")!);
+
             // Overlaps and dates in the wrong order are still decided by BookingService: the rule lives in one place.
             var guest = new Guest(Text("guestName")!, Text("guestEmail")!);
-            var answer = unitOfWork(service => ToHttp(service.Reserve(guest, room, new DateRange(start, end))));
+            var answer = unitOfWork((service, keys) =>
+            {
+                if (key is null) return ToHttp(service.Reserve(guest, room, new DateRange(start, end)));
+
+                // 1. Claim the key, in the same transaction as the booking. Step 3: a key used before fails here.
+                keys.Claim(key, hash);
+                // 2. Book exactly as P10 did.
+                var booking = service.Reserve(guest, room, new DateRange(start, end));
+                // 3. Store the answer under the key, or give the key back if the booking was refused.
+                if (booking is { Outcome: "Accepted", ReservationId: { } id }) keys.Complete(key, id, booking.NotificationFailed);
+                else keys.Release(key);
+                return ToHttp(booking);
+            });
             // Invalidate only after the unit of work, when the booking is saved in PostgreSQL. Raised earlier,
             // a search in between could store the old answer under the new version. 409 and 400 changed nothing.
             if (answer is IStatusCodeHttpResult { StatusCode: 201 }) cache.Invalidate();
@@ -118,7 +144,7 @@ public static class HotelApi
 
         app.MapDelete("/reservations/{id}", (string id) =>
         {
-            var answer = unitOfWork(service => service.Cancel(id)
+            var answer = unitOfWork((service, _) => service.Cancel(id)
                 ? Results.NoContent()
                 : Problem(404, "NotFound", $"There is no confirmed reservation {id}."));
             if (answer is IStatusCodeHttpResult { StatusCode: 204 }) cache.Invalidate(); // after the cancel is saved
