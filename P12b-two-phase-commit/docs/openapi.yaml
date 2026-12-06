@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel booking API
-  version: 1.4.0
+  version: 1.5.0
   description: >-
     Search the free rooms for a stay, book a room, and cancel a reservation.
     Dates are half-open: checkOut is the day the guest leaves, and that night is not booked.
@@ -113,12 +113,23 @@ paths:
             InvalidDates when a date is not written like 2026-11-12 or checkOut is not after checkIn.
             UnknownRoom when the hotel has no room with that number.
             InvalidRequest also when Idempotency-Key is empty or longer than 100 characters.
+        "402":
+          $ref: "#/components/responses/Problem"
+          description: >-
+            DepositDeclined when the guest's account cannot pay the deposit: 30% of the stay's price, 120 EUR
+            a night (since 1.5.0). Nothing is booked and nothing is taken.
         "409":
           $ref: "#/components/responses/Problem"
           description: Unavailable when the room is already booked for at least one night of the stay.
         "422":
           $ref: "#/components/responses/Problem"
           description: IdempotencyKeyReused when the Idempotency-Key was already used for a different booking (another guest, room or date).
+        "503":
+          $ref: "#/components/responses/Problem"
+          description: >-
+            NotBooked when the payments database did not answer, or the two databases could not both promise
+            to commit (since 1.5.0). Nothing is booked and nothing is taken; the same request can be sent again,
+            with the same Idempotency-Key.
   /reservations/{id}:
     get:
       operationId: getReservation
@@ -248,8 +259,11 @@ components:
       properties:
         title:
           type: string
-          enum: [Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound]
-          description: The name of the error. Clients compare this value; detail is a sentence for people and may change.
+          enum: [Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound, IdempotencyKeyReused, DepositDeclined, NotBooked]
+          description: >-
+            The name of the error. Clients compare this value; detail is a sentence for people and may change.
+            New titles can be added in a later version, so treat a title you do not know as a generic error for
+            its status code.
         status: { type: integer }
         detail: { type: string }
   responses:

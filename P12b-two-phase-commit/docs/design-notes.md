@@ -740,3 +740,20 @@ Then the code:
 
 36 green. With the Declined check removed, exactly `A_declined_deposit_books_nothing` failed. `--demo` prints the same nine lines; `--race` still gives one booking.
 
+## The coordinator (Step 3, second half)
+
+Tests first: `The_decision_is_written_before_anybody_is_told_to_commit` and `A_no_from_payments_undoes_the_promise_of_bookings`. They use databases that only write down, as SQL, what they were asked, and they compare the whole list in order. They did not compile, as they should.
+
+`Api/TwoPhaseCommit.cs`:
+- `TwoPhaseCommit` runs the protocol: prepare all, the decision, commit all. After a no it writes abort and rolls back every participant it asked. If the decision cannot be written, both stay prepared and it throws. After the decision it never undoes; a failed `COMMIT PREPARED` is logged "Not finished".
+- `PostgresParticipant` prepares on the request's own connection and finishes on a connection of the coordinator's own. It undoes nothing after PostgreSQL said no out loud (any SQLSTATE but classes 08 and 57), because then the name holds no promise of ours.
+- `PostgresDecisionLog` writes the decision as one statement on its own connection, committed when it returns.
+
+`Program.cs`: the unit of work rolls both back on an error answer. When no deposit was taken (a cancel, a retry answered from its key) it commits the hotel alone; otherwise it hands both to the coordinator, and an abort answers 503 `NotBooked`. `openapi.yaml` is 1.5.0: 402 and 503 on the booking, and three titles added to `Problem`. `IdempotencyKeyReused` had been missing from that list since 1.3.0.
+
+38 green. With the decision moved after phase two, exactly the order test failed.
+
+Live (`two-databases.md`): Nora 201 (R370); Ali 402 with 100.00 untouched; payments stopped, Maya 503 in 0.01 s; payments started, Maya 201 (R373). Three decisions, three payments, nothing prepared on either. I also ran the no vote live by filling the payments database's 10 promise slots by hand. Omar got 503 with `53200`, the notebook said abort, the hotel's promise was undone, and nothing was booked or taken. With the slots freed, the same booking became R375.
+
+One thing I noticed: the 201 handler queues the confirmation email and invalidates the cache before the unit of work commits. So a booking that the coordinator aborts can still send an email, and its guest gets the read-your-writes cookie. The cookie and the cache only cost a few primary reads. The email is wrong, and ADR-007 names it.
+

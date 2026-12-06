@@ -63,6 +63,12 @@ void RunApi()
     // holds one factory per DbContext type.
     var replicaDatabases = new PooledDbContextFactory<ReservationsDb>(new DbContextOptionsBuilder<ReservationsDb>().UseNpgsql(replicaConnection).Options);
     var paymentsDatabases = new PooledDbContextFactory<PaymentsDb>(new DbContextOptionsBuilder<PaymentsDb>().UseNpgsql(paymentsConnection).Options);
+    // P12b: the coordinator's own way in to each database, for the decision and for COMMIT PREPARED: they
+    // never wait for a connection a request is holding. Pooling=false: each statement gets a fresh
+    // connection, so a database that was restarted is simply connected to afresh.
+    var hotelFinishing = NpgsqlDataSource.Create($"{connection};Pooling=false");
+    var paymentsFinishing = NpgsqlDataSource.Create(paymentsConnection);
+    var coordinator = new TwoPhaseCommit(new PostgresDecisionLog(hotelFinishing));
     var email = new EmailNotificationSender(double.Parse(Environment.GetEnvironmentVariable("HOTEL_EMAIL_SECONDS") ?? "0", CultureInfo.InvariantCulture));
     // P10: the booking puts the confirmation on a queue and answers; a background worker sends it.
     // The queue holds at most 10 (HOTEL_QUEUE_CAPACITY); when it is full a confirmation is refused and counted.
@@ -84,7 +90,8 @@ void RunApi()
     // P11: all of it in one transaction, shared by the reservations and the idempotency keys, committed
     // only when the answer is not an error. A refused booking leaves no key behind, and a crash midway
     // leaves neither the key nor the booking. An exception rolls back too (the transaction is disposed).
-    // P12b: a second transaction, in the payments database, begun only when a deposit is taken.
+    // P12b: a second transaction, in the payments database, begun only when a deposit is taken. A request
+    // that changed both databases commits them together or not at all, with two-phase commit (ADR-007).
     IResult UnitOfWork(Func<BookingService, IIdempotencyStore, IResult> work)
     {
         using var db = databases.CreateDbContext();
@@ -100,11 +107,23 @@ void RunApi()
             transaction.Rollback(); // and the payments transaction, if any, when its DbContext is disposed
             return result;
         }
-        // One database after the other, as in Step 2 Part A: a crash between these two lines leaves a
-        // booking nobody paid for. The two-phase commit replaces this next.
-        transaction.Commit();
-        if (deposits.TakenFor is not null) paymentsDb.Database.CommitTransaction();
-        return result;
+        if (deposits.TakenFor is null)
+        {
+            // A cancel, or a retry answered from its key: only the hotel database changed.
+            transaction.Commit();
+            return result;
+        }
+        // Two databases changed: both promise, the decision is written, both commit. Neither transaction is
+        // committed or rolled back here afterwards: PREPARE TRANSACTION has ended both, and disposing them
+        // is enough. Disposing also rolls back a transaction that was never asked to prepare.
+        var outcome = coordinator.Commit(deposits.TakenFor,
+        [
+            new PostgresParticipant("booking", db.Database.GetDbConnection(), hotelFinishing),
+            new PostgresParticipant("payment", paymentsDb.Database.GetDbConnection(), paymentsFinishing),
+        ]);
+        return outcome == Outcome.Aborted
+            ? HotelApi.Problem(503, "NotBooked", "The two databases could not both promise to commit, so nothing was booked.")
+            : result;
     }
 
     // P12: one read, on the database the API asked for. No transaction and nothing to save. If the replica

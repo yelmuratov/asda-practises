@@ -60,3 +60,49 @@ COMMIT PREPARED 'booking-R902';
 | Afterwards | 0 prepared | 0 prepared |
 
 The promises outlived the sessions that made them: a promise belongs to the database, not to the connection. Whoever comes back, a person or a restarted coordinator, can finish the job, because each side is still holding its half and the decisions row says which way. The replica listed no promises (`pg_prepared_xacts` was empty there) and showed R902 only after `COMMIT PREPARED`. It only ever replays what the primary committed.
+
+## The app as the coordinator (Step 3)
+
+Every booking now does what I typed by hand for R902. `BookingService` takes the deposit in the request's payments transaction, then saves the booking in its hotel transaction. When the answer is 201 and a deposit was taken, the unit of work hands both to the coordinator: `PREPARE TRANSACTION` on both, the decision row, `COMMIT PREPARED` on both. Live, with the app on 5080:
+
+```text
+Nora books R8 20-22 Mar 2028 (2 nights):  {"id":"R370","status":"Confirmed",...}                      [201 in 0.19 s]
+Ali books R7 6-9 Mar 2028 (3 nights):     {"title":"DepositDeclined","status":402,...}                [402 in 0.03 s]
+ Container hotel-booking-payments-1  Stopped
+Maya books R8 12-14 Mar 2028:            {"title":"NotBooked","status":503,"detail":"The payments database did not answer, ..."}  [503 in 0.01 s]
+ Container hotel-booking-payments-1  Started
+Maya books the same again:               {"id":"R373","status":"Confirmed",...}                      [201 in 0.04 s]
+```
+
+| | Hotel database | Payments database |
+|---|---|---|
+| Reservations | R370 Nora, R373 Maya | - |
+| Decisions | R370 commit, R373 commit (and R902 from Step 2) | - |
+| Payments | - | R370 72.00, R373 72.00, R902 36.00 |
+| Balances | - | Ali 100.00, Maya 428.00, Nora 428.00, Omar 464.00 |
+| Still prepared | 0 | 0 |
+
+The stopped payments database answered in 0.01 s, not 2: a stopped container refuses the connection at once, and the 2 s connect timeout is for a machine that does not answer at all. Ali's refusal and Maya's 503 each used a reservation id (R371, R372) and left nothing else. A sequence never gives a number back, and nothing needs it to.
+
+**A "no" vote, live.** In the sheet's demo the abort path never runs against PostgreSQL, because Ali is refused before anybody promises. I made it run. I filled all 10 of the payments database's promise slots by hand (`BEGIN; PREPARE TRANSACTION 'filler-1';` ten times), then booked:
+
+```text
+Omar books R7 16-18 Mar 2028: {"title":"NotBooked","status":503,"detail":"The two databases could not both promise to commit, ..."}  [503 in 0.21 s]
+app log: payment-R374 did not promise (53200: maximum number of prepared transactions reached).
+hotel:    decisions R374 abort; Omar's booking: 0 rows; still prepared: 0
+payments: Omar 464.00; his payment: 0 rows
+-- fillers undone (ROLLBACK PREPARED), then the same booking again: R375, 201
+```
+
+The hotel database had promised booking-R374. The coordinator wrote abort and rolled that promise back. It did not touch payment-R374, because PostgreSQL had said no out loud (53200), so there was no promise under that name to undo.
+
+Every answer of a booking, and what it leaves:
+
+| Answer | Hotel database | Payments database |
+|---|---|---|
+| 201 | the reservation, and a decisions row: commit | the payment, and the deposit taken from the account |
+| 402 DepositDeclined | nothing (one reservation id used) | nothing |
+| 409 Unavailable | nothing | nothing: the deposit was rolled back with the booking |
+| 503 NotBooked, payments not answering | nothing | nothing |
+| 503 NotBooked, a database could not promise | a decisions row: abort; the booking's promise undone | nothing |
+| 500, the decision could not be written | the booking, still prepared | the payment, still prepared: finish both by hand (Step 5) |
