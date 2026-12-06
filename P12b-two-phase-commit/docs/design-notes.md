@@ -779,3 +779,26 @@ Three runs: one after the other 3.3–3.6 ms at the median, two-phase commit 8.1
 - Consequences: what a no and a crash measured; 5 ms and the locks held for the whole exchange; the stuck promise and that nothing finishes it by itself; what the 30 s timeout does and does not do; the ten slots; the email sent before the commit.
 - Rejected: one after the other, one database, a saga, no statement timeout, and the deposit rule in `BookingService`.
 
+## After
+
+Run on 2026-12-06 at 10:22:
+- Checks: 38 passed, 0 failed (9 behaviour, 3 architecture, 18 API, 4 queue, 2 retry, 2 two-phase commit), three runs in a row. The four tests added for P12b are the deposit taken, a declined deposit, the decision before anybody is told, and a no that undoes the other promise. Ignoring a declined deposit failed exactly its test; writing the decision after phase two failed exactly the order test.
+- `--demo` prints the same nine lines as Before; `--race` prints "Only one guest has R7."
+- The databases agree. There are 261 reservations (256 + R902, R370, R373, R375, R376). The notebook has six rows: five commit and R374 abort. Payments has five rows, 324.00 in all: one per commit, none for the abort.
+
+I also updated R2 in `requirements.md` (the deposit) and the deposit rows and the Reservations → Payments message in `contexts.md` (called since P12b, with the guest's email and `Unavailable`).
+
+## Check and hand-over
+
+Checked on 2026-12-06 against the P12b checklist:
+
+- [x] Every server allows promises: `SHOW max_prepared_transactions` is 10 on db, the replica and payments.
+- [x] A booking takes its deposit on both databases: a 201 leaves the reservation, the payment and a decisions row, commit (R370, R373).
+- [x] A guest who cannot pay books nothing: Ali's three nights answered 402, and he still has 100.00.
+- [x] A stopped payments database books nothing: 503, and neither database changed.
+- [x] Nothing is left prepared: `pg_prepared_xacts` is 0 on the hotel database, the replica and payments.
+- [x] Checks: 38 green (34 from P12 and four new).
+- [x] `docs/two-databases.md`, `docs/two-phase-cost.md` and `docs/adr-007-two-phase-commit.md` exist. `openapi.yaml` is 1.5.0; `db/payments.sql` and the `decisions` table in `db/init.sql` are there.
+
+`docker compose ps` showed all four services up (replica and payments healthy), and the replica streaming, `async`, 0 bytes behind. Then they were stopped with `docker compose down` (without `-v`). P12c starts from this data: the hotel, the replica and the payments database keep their volumes.
+

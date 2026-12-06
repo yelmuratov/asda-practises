@@ -20,9 +20,10 @@ The hotel's words, used the same way in conversation, in these documents and in 
 | Book | Ask for a room for some nights; the answer is Accepted, Unavailable or InvalidDates | `BookingService.Reserve(guest, room, stay)` |
 | Cancel | Withdraw a reservation by its id, e.g. Maya cancels R101 | `BookingService.Cancel(id)` |
 | Free rooms | The rooms with no Confirmed reservation sharing a night with the stay | `BookingService.FindFreeRooms(stay)` |
-| Deposit | 30% of the stay's price, taken when the guest books (from P17) | `IPaymentService.TakeDeposit(reservationId, stayPrice)` (since P06; not called until P17) |
+| Deposit | 30% of the stay's price, taken when the guest books (since P12b) | `IPaymentService.TakeDeposit(reservationId, guestEmail, stayPrice)` (since P06; called since P12b, which added the guest) |
 | Paid | The deposit was taken | `PaymentStatus.Paid` |
 | Declined | The deposit could not be taken (e.g. the card was refused); no money moved | `PaymentStatus.Declined` |
+| Unavailable | Nobody knows whether money moved: the payments database did not answer (since P12b) | `PaymentStatus.Unavailable` |
 | Confirmation message | The email or SMS that tells the guest "R101 is confirmed: room R7, 12–14 November" | `Confirmation`, sent with `INotificationSender.SendConfirmation(confirmation)` |
 | Sent | The provider accepted the message | not in code yet as a message status (`EmailNotificationSender.Sent` only counts messages) |
 | Failed | The message could not be sent; it is recorded and never changes the reservation | not in code yet as a message status (`BookingResult.NotificationFailed` only reports it to the caller) |
@@ -65,7 +66,7 @@ Rules this context owns:
 - Check-out must be after check-in (card 2).
 - Cancelling a reservation frees its nights for new bookings (card 3).
 
-Needs from other contexts: the list of rooms (Rooms); from P17, Paid or Declined for a deposit (Payments).
+Needs from other contexts: the list of rooms (Rooms); since P12b, Paid or Declined for a deposit (Payments).
 Tells other contexts: ReservationConfirmed (Notifications).
 
 ## Payments
@@ -144,23 +145,24 @@ Reservations waits for this answer before it searches or books.
 
 Never crosses: reservations. Rooms never learns who booked which room. Since P06, `Program.cs` asks Rooms' public contract for the list (`IRoomCatalog.All()`) and hands it to `BookingService`.
 
-### Reservations → Payments: take a deposit (question, from P17)
+### Reservations → Payments: take a deposit (question, since P12b)
 
-Sent when: a booking needs a deposit, after the room is held (from P17).
+Sent when: a booking needs a deposit, after its reservation id and before it is saved (since P12b; the plan was P17).
 
 What Reservations sends:
 - reservationId: R101
-- stayPrice: 240 (Payments takes 30% of it: 72)
+- guestEmail: maya@example.com (whose account pays; added in P12b)
+- stayPrice: 240, from Rooms' nightly price (120) times the nights (Payments takes 30% of it: 72)
 
 The answer and its fields:
 - reservationId: R101
-- result: Paid or Declined
+- result: Paid, Declined or (since P12b) Unavailable
 
-Reservations waits for the answer and decides what Declined means for the booking.
+Reservations waits for the answer and decides what it means for the booking: Declined is DepositDeclined (402), Unavailable is NotBooked (503).
 
 Never crosses: card details never reach Reservations, and Payments never changes a reservation's status itself.
 
-Since P06 the contract exists: `IPaymentService.TakeDeposit(reservationId, stayPrice)` answers `PaymentStatus.Paid` or `Declined`. Nothing calls it until P17.
+Since P06 the contract exists. Since P12b `BookingService` calls `IPaymentService.TakeDeposit(reservationId, guestEmail, stayPrice)` for every booking. The deposit lives in its own database, and the booking and the deposit commit together with two-phase commit (ADR-007).
 
 ### Reservations → Notifications: ReservationConfirmed (event)
 

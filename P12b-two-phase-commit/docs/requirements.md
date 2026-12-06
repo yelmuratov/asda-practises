@@ -4,7 +4,7 @@ The hotel has two rooms: R7 (standard) and R8 (deluxe). Guests book on the websi
 
 Dates count nights, not days. A stay of 12–14 November uses the nights of the 12th and the 13th. The 14th is the check-out day, so the next guest can check in that day (a half-open date range: check-in counts, check-out does not).
 
-Not in version 1: prices, payments, invoices, logins, housekeeping.
+Not in version 1: prices, payments, invoices, logins, housekeeping. (Since P12b a booking takes a deposit from the guest's account, at one price of 120 EUR a night: see R2.)
 
 ## R1 · Search
 A guest or receptionist can list the rooms that are free for given dates.
@@ -16,6 +16,8 @@ A guest or receptionist can book a free room. The app answers with a reservation
 Check: Maya books R7 for 12–14 November → Accepted R101.
 Proof: Maya books R7 12-14 Nov: Accepted R101
 Sent again (since P11): when the answer is lost, the client sends the same booking with the same `Idempotency-Key` and gets the first answer, Accepted R101, not Unavailable for her own room; nothing is booked twice. The same key on a different booking is refused (422). Proof: tests `The_same_key_twice_makes_one_booking_and_returns_the_same_id` and `The_same_key_on_a_different_booking_answers_422`; on the running app, on one instance and across two (`retry-trace.md`, ADR-005).
+
+Deposit (since P12b): a booking takes 30% of the stay's price from the guest's account in the payments database, and the booking and the deposit commit together or not at all (ADR-007). Maya's 12–14 November costs 240, so 72 is taken. A guest who cannot pay gets DepositDeclined (402) and nothing is booked. Proof: tests `A_booking_takes_the_deposit` and `A_declined_deposit_books_nothing`; on the running app, R370 left a reservation, a payment of 72.00 and a decisions row, and Ali's three nights (deposit 108, he has 100) answered 402 with his 100.00 untouched (`two-databases.md`).
 
 ## R3 · No clash
 A room never has two Confirmed bookings on the same night. Check-out must be after check-in.
