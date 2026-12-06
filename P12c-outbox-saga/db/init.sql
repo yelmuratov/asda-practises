@@ -64,3 +64,24 @@ CREATE TABLE decisions (
     decision       text NOT NULL CHECK (decision IN ('commit', 'abort')),
     decided_at     timestamptz NOT NULL DEFAULT now()
 );
+
+-- P12c: the outbox (Notifications). The confirmation email a booking owes is a row here, written in the
+-- booking's own transaction: the booking and "an email is owed" commit together or not at all. The relay
+-- hands each unsent row to the broker, then marks it sent. One note per booking and event.
+CREATE TABLE outbox (
+    id             bigint GENERATED ALWAYS AS IDENTITY (START WITH 9001) PRIMARY KEY,
+    event          text NOT NULL,                 -- BookingConfirmed
+    reservation_id text NOT NULL,
+    payload        jsonb NOT NULL,                -- the Confirmation's five fields
+    sent           boolean NOT NULL DEFAULT false,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (reservation_id, event)
+);
+
+-- P12c: the email service's memory. One row per note it has sent an email for, committed after the email
+-- and before the broker is told the note is done. A note delivered again finds its row and sends nothing.
+CREATE TABLE emails (
+    note_id        bigint PRIMARY KEY,
+    reservation_id text NOT NULL,
+    sent_at        timestamptz NOT NULL DEFAULT now()
+);

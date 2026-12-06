@@ -816,3 +816,18 @@ The broker is a second Redis in `docker-compose.yml` on 127.0.0.1:16380, from th
 
 P12b's app with `HOTEL_EMAIL_SECONDS=10`: Maya booked R380 (201), `/stats` said accepted 1, completed 0, and the app was killed with SIGKILL. After the restart R380 was Confirmed with its 72 paid, `/stats` said 0, and no email ever went. P10's drain only runs on a polite stop (`outbox-trace.md`).
 
+## The outbox (Step 2)
+
+Decisions:
+- The confirmation is a row in `outbox`, in the booking's own transaction (`OutboxNotificationSender`, on the request's DbContext). The booking and "an email is owed" commit together, through P12b's two-phase commit too.
+- BookingService no longer catches a failed confirmation. A note that cannot be written fails the booking, and the transaction takes both back. That reverses R6's old wording: there is no more "booked, but the email will not come".
+- The relay, the broker, the email service and the two tables are Notifications' business, in `Notifications/Internal`. The architecture rules still hold: Notifications names only EF Core's `DbContext`, never Reservations.
+- The relay publishes, then marks; the email service records, sends, commits, then acknowledges. Each of the four can die at any point and the email is still sent at least once. A second email needs a send that happened and a record that never committed.
+- P10's in-memory queue is gone: `QueuedNotificationSender`, `NotificationCounts` and their four tests. `HOTEL_QUEUE_CAPACITY` and `HOTEL_WORKERS` are not read any more, and nothing drains on stop. The five notification counters stay in `GET /stats` at 0, so a client written for contract 1.5.0, which requires them, still finds them. Contract 1.6.0 marks them deprecated.
+- The P11 test that a retry repeats `notificationFailed: true` is gone too: no booking can be answered that way any more.
+- The broker connection fails fast and reconnects by itself (`AbortOnConnectFail=false`, `BacklogPolicy.FailFast`, 2 s timeouts). The app starts with the broker down, and the loops recovered on their own when it came back. The cache's connection is unchanged: it still stops the app at start if the cache is down.
+
+Checks: 36 green (38 − 4 queue tests − 1 retry test + 3 outbox tests). Publishing after marking failed exactly the two relay tests; ignoring the `emails` record failed exactly the once-per-note test.
+
+Live (`outbox-trace.md`): an ordinary booking emailed within 1.5 s. With the broker stopped Nora still got 201 in 0.08 s, and her note 9002 waited unsent until the broker was started, then went out. A relay killed before marking left note 9003 twice in the broker, and the guest got one email, with 0 pending. The crash also cost Omar his answer, though R383 was committed: the relay picks up a note within 200 ms, so a crash there lands right after the commit.
+

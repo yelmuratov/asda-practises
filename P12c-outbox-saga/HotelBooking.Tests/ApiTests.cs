@@ -227,21 +227,6 @@ public class ApiTests
         Assert.Equal(2, store.Count);
     }
 
-    // P11: a retry answers what the first attempt answered, including notificationFailed (P10). A replay
-    // that always said false would tell the guest an email is coming when it is not.
-    [Fact]
-    public async Task A_retry_repeats_notificationFailed_from_the_first_answer()
-    {
-        var (client, store) = await NewClientWithStore(sender: new FakeNotificationSender(fail: true));
-
-        var first = await client.SendAsync(Booking("k-7f3a", Maya));
-        var retry = await client.SendAsync(Booking("k-7f3a", Maya));
-
-        Assert.Equal("""{"id":"R101","status":"Confirmed","notificationFailed":true}""", await first.Content.ReadAsStringAsync());
-        Assert.Equal(await first.Content.ReadAsStringAsync(), await retry.Content.ReadAsStringAsync());
-        Assert.Equal(1, store.Count);
-    }
-
     // P12 Step 3: the booking page answers the booking, or 404 for an id nobody booked.
     [Fact]
     public async Task A_booking_can_be_read_back()

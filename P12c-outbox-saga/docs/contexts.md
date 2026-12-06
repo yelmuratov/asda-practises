@@ -25,7 +25,7 @@ The hotel's words, used the same way in conversation, in these documents and in 
 | Declined | The deposit could not be taken (e.g. the card was refused); no money moved | `PaymentStatus.Declined` |
 | Unavailable | Nobody knows whether money moved: the payments database did not answer (since P12b) | `PaymentStatus.Unavailable` |
 | Confirmation message | The email or SMS that tells the guest "R101 is confirmed: room R7, 12–14 November" | `Confirmation`, sent with `INotificationSender.SendConfirmation(confirmation)` |
-| Sent | The provider accepted the message | not in code yet as a message status (`EmailNotificationSender.Sent` only counts messages) |
+| Sent | The provider accepted the message | since P12c a row in the `emails` table, one per note id (`IEmailLog.Record`) |
 | Failed | The message could not be sent; it is recorded and never changes the reservation | not in code yet as a message status (`BookingResult.NotificationFailed` only reports it to the caller) |
 
 ## Rooms
@@ -176,5 +176,7 @@ Fields:
 - checkOut: 2026-11-14
 
 Reservations does not wait for an answer. A failed message never changes R101 (rule R6).
+
+Since P12c the event travels through an outbox: `OutboxNotificationSender` writes it as a row of `outbox` (event `BookingConfirmed`, the five fields as JSON) in the booking's own transaction. The relay hands it to the broker, and the email service sends it once per note id. Reservations still only calls `INotificationSender.SendConfirmation`; how the message travels stays Notifications' business.
 
 Never crosses: Reservations' list of reservations. Notifications never reads it. Since P06, Reservations sends Notifications' own `Confirmation` record with exactly these five fields; the `Reservation` class never crosses to Notifications.

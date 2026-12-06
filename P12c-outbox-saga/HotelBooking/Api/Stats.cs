@@ -1,4 +1,3 @@
-using HotelBooking.Notifications;
 using HotelBooking.Reservations;
 using HotelBooking.Rooms;
 
@@ -15,14 +14,15 @@ public class Stats
     public void AddCacheHit() => Interlocked.Increment(ref _cacheHits);
     public void AddCacheMiss() => Interlocked.Increment(ref _cacheMisses);
 
-    // P10: with a confirmation queue, its five counters come after the four of P08.
-    public object Answer(NotificationCounts? notifications = null) => notifications is { } queue
+    // P10 added the confirmation queue's five counters after the four of P08. P12c: the queue in memory
+    // is gone (the outbox replaced it), so they are always 0. The running app still sends them, so a client
+    // written for contract 1.5.0, which requires them, keeps working; 1.6.0 marks them deprecated.
+    public object Answer(bool notificationCounters = false) => notificationCounters
         ? new
         {
             searches = Interlocked.Read(ref _searches), databaseQueries = Interlocked.Read(ref _databaseQueries),
             cacheHits = Interlocked.Read(ref _cacheHits), cacheMisses = Interlocked.Read(ref _cacheMisses),
-            notificationsAccepted = queue.Accepted, notificationsRejected = queue.Rejected,
-            notificationsCompleted = queue.Completed, notificationsFailed = queue.Failed, notificationsQueued = queue.Queued,
+            notificationsAccepted = 0, notificationsRejected = 0, notificationsCompleted = 0, notificationsFailed = 0, notificationsQueued = 0,
         }
         : new
         {

@@ -5,7 +5,8 @@ using HotelBooking.Rooms;
 namespace HotelBooking.Reservations;
 
 // Owns the booking rule (Reservations module). Runs each request in the order of the sequence diagram:
-// check dates, check overlap, take the deposit (P12b), save, notify, answer. Uses only the public
+// check dates, check overlap, take the deposit (P12b), save, write the confirmation (P12c: a note in the
+// outbox, in the same transaction), answer. Uses only the public
 // contracts of Rooms, Payments and Notifications; Program decides which store, payment service and
 // sender are plugged in.
 public class BookingService(IReadOnlyList<Room> rooms, IReservationStore store, IPaymentService payments,
@@ -40,16 +41,11 @@ public class BookingService(IReadOnlyList<Room> rooms, IReservationStore store, 
             // was true when it ran; the guest gets the same answer as if it had seen that booking.
             return new("Unavailable");
         }
-        try
-        {
-            // Notifications gets its own message with the five fields it needs, not the Reservation.
-            notifications.SendConfirmation(new Confirmation(reservation.Id, guest.Email, room.Number, stay.CheckIn, stay.CheckOut));
-        }
-        catch (Exception)
-        {
-            // R6: the booking is already saved, so a failed message must not undo or hide it.
-            return new("Accepted", reservation.Id, NotificationFailed: true);
-        }
+        // Notifications gets its own message with the five fields it needs, not the Reservation.
+        // P12c: no try/catch any more. The confirmation is a row in the booking's own transaction (the
+        // outbox), so it cannot fail apart from the booking: a note that cannot be written fails the
+        // booking, and the transaction takes both back. Sending the email is the email service's job, later.
+        notifications.SendConfirmation(new Confirmation(reservation.Id, guest.Email, room.Number, stay.CheckIn, stay.CheckOut));
         return new("Accepted", reservation.Id);
     }
 

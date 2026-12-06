@@ -1,4 +1,4 @@
-// P12b hotel booking: the P06 modular monolith behind an HTTP API on http://localhost:5080, with its
+// P12c hotel booking: the P06 modular monolith behind an HTTP API on http://localhost:5080, with its
 // reservations in PostgreSQL and the free-room search cached in Redis (first: docker compose up -d).
 // This file is the wiring: the only app file that names the Internal classes of the modules.
 //   dotnet run --project HotelBooking            -> the API on http://localhost:5080
@@ -9,12 +9,15 @@
 //   HOTEL_PORT=5081     a second copy of the app on another port, against the same database
 // P10, also for experiments:
 //   HOTEL_EMAIL_SECONDS=1   the confirmation email takes 1 s, like a real mail server
-//   HOTEL_QUEUE_CAPACITY=10, HOTEL_WORKERS=1   the confirmation queue's limit and its workers (these are the defaults)
 // P11: POST /reservations accepts an Idempotency-Key header (ADR-005); keys older than 24 hours are deleted hourly.
 // P12: reads that may be a moment old go to the replica on 15433 (HOTEL_REPLICA_PORT).
 // P12b: a booking takes its deposit in the payments database on 15434 (HOTEL_PAYMENTS_PORT), and the two
 // commit together with two-phase commit (ADR-007). For the Step 5 experiment only:
 //   HOTEL_CRASH_BETWEEN_PHASES=1   the app kills itself after a decision is written, before either database is told
+// P12c: the confirmation is a note in the outbox, written in the booking's transaction. A relay hands it to
+// the broker (a second Redis on 16380, HOTEL_BROKER_PORT) and the email service sends it, once per note.
+// For the Step 2 experiment only:
+//   HOTEL_CRASH_BEFORE_MARK=1   the app kills itself after the relay published a note, before marking it sent
 using System.Diagnostics;
 using System.Globalization;
 using HotelBooking.Api;
@@ -84,12 +87,27 @@ void RunApi()
         Console.Out.Flush();
         Process.GetCurrentProcess().Kill();
     }
+    // The mail server, used only by the email service below (HOTEL_EMAIL_SECONDS makes it slow).
     var email = new EmailNotificationSender(double.Parse(Environment.GetEnvironmentVariable("HOTEL_EMAIL_SECONDS") ?? "0", CultureInfo.InvariantCulture));
-    // P10: the booking puts the confirmation on a queue and answers; a background worker sends it.
-    // The queue holds at most 10 (HOTEL_QUEUE_CAPACITY); when it is full a confirmation is refused and counted.
-    var notifications = new QueuedNotificationSender(email,
-        int.Parse(Environment.GetEnvironmentVariable("HOTEL_QUEUE_CAPACITY") ?? "10"),
-        int.Parse(Environment.GetEnvironmentVariable("HOTEL_WORKERS") ?? "1"));
+
+    // P12c: the relay and the email service each run a short transaction per pass, on connections of their
+    // own. Pooling=false: a hotel database that was restarted is simply connected to afresh.
+    var hotelLoops = NpgsqlDataSource.Create($"{connection};Pooling=false");
+    // The broker: unlike the cache, the app starts without it and keeps trying (FailFast: a command answers
+    // at once while it is down). A booking never waits for it; only the email does.
+    var broker = new RedisStreamBroker(ConnectionMultiplexer.Connect(
+        RedisStreamBroker.FailFast($"localhost:{Environment.GetEnvironmentVariable("HOTEL_BROKER_PORT") ?? "16380"}")));
+    var relay = new OutboxRelay(hotelLoops, broker, BeforeMark);
+    var emailService = new EmailServiceLoop(hotelLoops, broker, email);
+
+    // P12c Step 2: the relay dies after the broker took a note and before the note is marked sent.
+    static void BeforeMark(long noteId)
+    {
+        if (Environment.GetEnvironmentVariable("HOTEL_CRASH_BEFORE_MARK") != "1") return;
+        Console.WriteLine($"HOTEL_CRASH_BEFORE_MARK: note {noteId} is published and still unsent - stopping now.");
+        Console.Out.Flush();
+        Process.GetCurrentProcess().Kill();
+    }
     var stats = new Stats();
     // Connect stops the app here if Redis is not running.
     var redis = ConnectionMultiplexer.Connect($"localhost:{Environment.GetEnvironmentVariable("HOTEL_REDIS_PORT") ?? "16379"}");
@@ -115,7 +133,8 @@ void RunApi()
         var store = new PostgresReservationStore(db, rooms);
         var keys = new PostgresIdempotencyStore(db);
         var deposits = new PostgresPaymentService(paymentsDb);
-        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), deposits, notifications, slowStepMs), keys);
+        // P12c: the confirmation goes into the outbox, on this request's own DbContext and transaction.
+        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), deposits, new OutboxNotificationSender(db), slowStepMs), keys);
         store.SaveChanges();
         if (result is IStatusCodeHttpResult { StatusCode: >= 400 })
         {
@@ -167,7 +186,8 @@ void RunApi()
     {
         using var db = factory.CreateDbContext();
         var store = new PostgresReservationStore(db, rooms);
-        return work(new BookingService(rooms, new CountingReservationStore(store, stats), noDeposits, notifications));
+        // A read never books, so it never writes a note (on the replica it could not).
+        return work(new BookingService(rooms, new CountingReservationStore(store, stats), noDeposits, new OutboxNotificationSender(db)));
     }
 
     // Npgsql's errors, wherever EF Core has wrapped them: a refused connection, "the database system is starting up".
@@ -180,7 +200,7 @@ void RunApi()
 
     var ownWrites = new ReadYourWrites(TimeProvider.System, writeWindow);
 
-    HotelApi.Map(app, rooms, UnitOfWork, Reads, ownWrites, stats, cache, notifications);
+    HotelApi.Map(app, rooms, UnitOfWork, Reads, ownWrites, stats, cache, notificationCounters: true);
 
     // P11: idempotency keys are kept 24 hours, far longer than any client keeps retrying, then deleted:
     // once when the app starts and every hour after, so a key lives 24 to 25 hours. A failed cleanup is
@@ -200,15 +220,14 @@ void RunApi()
     }, null, TimeSpan.Zero, TimeSpan.FromHours(1));
     app.Lifetime.ApplicationStopping.Register(() => keyCleanup.Dispose());
 
-    // P10 Step 6: when the app is asked to stop (Ctrl+C, SIGTERM, a deploy), send what is still queued
-    // first, for at most 15 s: a full queue of 10 at 1 s an email fits. ApplicationStopped comes after
-    // the last request has finished, so no new confirmation arrives while the queue drains.
-    app.Lifetime.ApplicationStopped.Register(() =>
+    // P12c: nothing to drain on the way out any more (P10's Step 6). What is owed is in the outbox and the
+    // broker, on disk, and the next start carries it on: a polite stop and a kill leave the same thing behind.
+    relay.Start();
+    emailService.Start();
+    app.Lifetime.ApplicationStopping.Register(() =>
     {
-        Console.WriteLine($"Stopping: {notifications.Counts().Queued} confirmation(s) still queued; sending them for at most 15 s...");
-        var counts = notifications.Close(TimeSpan.FromSeconds(15));
-        Console.WriteLine($"Confirmation queue closed: accepted {counts.Accepted}, sent {counts.Completed}, failed {counts.Failed}, " +
-            $"not sent {counts.Accepted - counts.Completed - counts.Failed}.");
+        relay.Dispose();
+        emailService.Dispose();
     });
     app.Run($"http://localhost:{Environment.GetEnvironmentVariable("HOTEL_PORT") ?? "5080"}");
 }

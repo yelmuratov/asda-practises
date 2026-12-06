@@ -107,14 +107,14 @@ public class BookingServiceTests
         Assert.Equal(["R101", "R102"], sender.Sent);
     }
 
+    // R6 until P12b: a failed confirmation kept the booking and said so. P12c: the confirmation is a note
+    // written in the booking's own transaction (the outbox), so a note that cannot be written is the
+    // booking failing, and BookingService must not hide it. The transaction then takes back both.
     [Fact]
-    public void A_failed_confirmation_keeps_the_booking()
+    public void A_confirmation_that_cannot_be_written_fails_the_booking()
     {
-        var (service, store, _) = NewService(failingSender: true);
-        var result = service.Reserve(Maya, R7, Nov(12, 14));
-        Assert.Equal("Accepted R101", result.ToString());
-        Assert.True(result.NotificationFailed);
-        Assert.Equal(1, store.Count);
+        var (service, _, _) = NewService(failingSender: true);
+        Assert.Throws<InvalidOperationException>(() => service.Reserve(Maya, R7, Nov(12, 14)));
     }
 
     [Fact]

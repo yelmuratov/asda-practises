@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel booking API
-  version: 1.5.0
+  version: 1.6.0
   description: >-
     Search the free rooms for a stay, book a room, and cancel a reservation.
     Dates are half-open: checkOut is the day the guest leaves, and that night is not booked.
@@ -65,6 +65,8 @@ paths:
         queue (P10). They start at 0 when the app starts and count this running app only; every instance
         has its own. databaseQueries counts every question the reservation store sends to PostgreSQL.
         When the worker is idle, notificationsAccepted = notificationsCompleted + notificationsFailed + notificationsQueued.
+        Since 1.6.0 the five notification counters are always 0 and deprecated: the confirmation is written to an
+        outbox in the booking's own transaction, and the queue they counted is gone.
       responses:
         "200":
           description: The counters.
@@ -231,6 +233,8 @@ components:
             True when the booking is saved but its confirmation email will not be sent (rule R6). Since 1.2.0
             the email is sent after this answer, so this is true when the email queue was full and refused it;
             an email that fails later, after the answer, is counted in GET /stats as notificationsFailed.
+            Since 1.6.0 it is always false: the email is owed in the same commit as the booking and is sent
+            later, however long the mail server is down.
     ReservationDetails:
       type: object
       required: [id, room, checkIn, checkOut, status]
@@ -248,11 +252,11 @@ components:
         databaseQueries: { type: integer, minimum: 0, description: Questions the reservation store sent to PostgreSQL. }
         cacheHits: { type: integer, minimum: 0, description: Searches answered from a copy in Redis. }
         cacheMisses: { type: integer, minimum: 0, description: Searches that found no copy and asked PostgreSQL. }
-        notificationsAccepted: { type: integer, minimum: 0, description: Confirmation emails the queue took. }
-        notificationsRejected: { type: integer, minimum: 0, description: Confirmation emails the queue refused because it was full. Those bookings were still saved and answered notificationFailed true. }
-        notificationsCompleted: { type: integer, minimum: 0, description: Confirmation emails the worker has sent. }
-        notificationsFailed: { type: integer, minimum: 0, description: Confirmation emails the worker tried to send and could not. }
-        notificationsQueued: { type: integer, minimum: 0, description: Confirmation emails waiting right now. }
+        notificationsAccepted: { type: integer, minimum: 0, deprecated: true, description: Confirmation emails the queue took. Always 0 since 1.6.0. }
+        notificationsRejected: { type: integer, minimum: 0, deprecated: true, description: Confirmation emails the queue refused because it was full. Those bookings were still saved and answered notificationFailed true. Always 0 since 1.6.0. }
+        notificationsCompleted: { type: integer, minimum: 0, deprecated: true, description: Confirmation emails the worker has sent. Always 0 since 1.6.0. }
+        notificationsFailed: { type: integer, minimum: 0, deprecated: true, description: Confirmation emails the worker tried to send and could not. Always 0 since 1.6.0. }
+        notificationsQueued: { type: integer, minimum: 0, deprecated: true, description: Confirmation emails waiting right now. Always 0 since 1.6.0. }
     Problem:
       type: object
       required: [title, status, detail]
