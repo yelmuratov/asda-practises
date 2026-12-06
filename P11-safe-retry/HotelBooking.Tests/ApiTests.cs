@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using HotelBooking.Api;
+using HotelBooking.Notifications;
 using HotelBooking.Notifications.Internal;
 using HotelBooking.Reservations;
 using HotelBooking.Reservations.Internal;
@@ -37,11 +38,12 @@ public class ApiTests
 
     // The web app with the in-memory store, counted for GET /stats, and the cache in a dictionary.
     // slowStepMs widens the gap between check and save, as HOTEL_SLOW_STEP does for the real app.
-    private static async Task<(HttpClient Client, InMemoryReservationStore Store)> NewClientWithStore(int slowStepMs = 0)
+    // P11: sender replaces the email sender, so a test can make every confirmation fail.
+    private static async Task<(HttpClient Client, InMemoryReservationStore Store)> NewClientWithStore(int slowStepMs = 0, INotificationSender? sender = null)
     {
         var stats = new Stats();
         var store = new InMemoryReservationStore();
-        var service = new BookingService(Rooms, new CountingReservationStore(store, stats), new EmailNotificationSender(), slowStepMs);
+        var service = new BookingService(Rooms, new CountingReservationStore(store, stats), sender ?? new EmailNotificationSender(), slowStepMs);
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         var app = builder.Build();
@@ -171,5 +173,35 @@ public class ApiTests
         Assert.Equal(HttpStatusCode.UnprocessableEntity, reused.StatusCode);
         Assert.Equal("IdempotencyKeyReused", await Title(reused));
         Assert.Equal(1, store.Count); // R8 was not booked
+    }
+
+    // P11 check: the keys must not get in the way of ordinary bookings. Two keys are two intentions.
+    [Fact]
+    public async Task Two_different_keys_make_two_bookings()
+    {
+        var (client, store) = await NewClientWithStore();
+        var r8 = new { guestName = "Maya", guestEmail = "maya@example.com", room = "R8", checkIn = "2026-11-12", checkOut = "2026-11-14" };
+
+        var first = await client.SendAsync(Booking("k-7f3a", Maya));
+        var second = await client.SendAsync(Booking("k-91c2", r8));
+
+        Assert.Equal("""{"id":"R101","status":"Confirmed","notificationFailed":false}""", await first.Content.ReadAsStringAsync());
+        Assert.Equal("""{"id":"R102","status":"Confirmed","notificationFailed":false}""", await second.Content.ReadAsStringAsync());
+        Assert.Equal(2, store.Count);
+    }
+
+    // P11: a retry answers what the first attempt answered, including notificationFailed (P10). A replay
+    // that always said false would tell the guest an email is coming when it is not.
+    [Fact]
+    public async Task A_retry_repeats_notificationFailed_from_the_first_answer()
+    {
+        var (client, store) = await NewClientWithStore(sender: new FakeNotificationSender(fail: true));
+
+        var first = await client.SendAsync(Booking("k-7f3a", Maya));
+        var retry = await client.SendAsync(Booking("k-7f3a", Maya));
+
+        Assert.Equal("""{"id":"R101","status":"Confirmed","notificationFailed":true}""", await first.Content.ReadAsStringAsync());
+        Assert.Equal(await first.Content.ReadAsStringAsync(), await retry.Content.ReadAsStringAsync());
+        Assert.Equal(1, store.Count);
     }
 }

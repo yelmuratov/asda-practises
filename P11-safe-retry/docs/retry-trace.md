@@ -160,3 +160,17 @@ The first attempt was still booking when the phone gave up; the server finished 
 The waits were 69 ms (ceiling 100) and 139 ms (ceiling 200): random, so a thousand phones that lost their answers at the same moment do not come back at the same moment.
 
 There are now two retry layers, and I checked that they do not multiply. The client retries a whole request. The server retries one deadlocked INSERT once, inside a request (Step 3). Nothing else retries: `HttpClient` does not by default, and EF Core's execution strategy here does not retry. So one attempt is at most two INSERTs, never 3 × 3.
+
+## Two instances
+
+The keys are in PostgreSQL, so every copy of the app sees the same ones. The first attempt went to the app on 5080, the retry 0.3 s later to a second copy on 5081 (both `HOTEL_SLOW_STEP=1`), and a late retry to 5081 again:
+
+```text
+first to 5080 (sent at 0.0 s): 201 done at 1.36 s  {"id":"R361","status":"Confirmed","notificationFailed":false}
+retry to 5081 (sent at 0.3 s): 201 done at 1.46 s  {"id":"R361","status":"Confirmed","notificationFailed":false}
+late retry to 5081: 201  {"id":"R361","status":"Confirmed","notificationFailed":false}
+all three bodies identical
+1 reservation(s) for Nora R8 20-22 Nov 2027
+```
+
+The retry on 5081 waited behind the key that 5080's transaction held, exactly as on one instance. A load balancer may send a retry anywhere, and it does not matter.

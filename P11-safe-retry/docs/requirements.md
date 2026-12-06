@@ -15,6 +15,7 @@ Proof: Free rooms 12-14 Nov: R7, R8
 A guest or receptionist can book a free room. The app answers with a reservation id.
 Check: Maya books R7 for 12–14 November → Accepted R101.
 Proof: Maya books R7 12-14 Nov: Accepted R101
+Sent again (since P11): when the answer is lost, the client sends the same booking with the same `Idempotency-Key` and gets the first answer, Accepted R101, not Unavailable for her own room; nothing is booked twice. The same key on a different booking is refused (422). Proof: tests `The_same_key_twice_makes_one_booking_and_returns_the_same_id` and `The_same_key_on_a_different_booking_answers_422`; on the running app, on one instance and across two (`retry-trace.md`, ADR-005).
 
 ## R3 · No clash
 A room never has two Confirmed bookings on the same night. Check-out must be after check-in.

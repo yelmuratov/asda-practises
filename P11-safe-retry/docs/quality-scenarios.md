@@ -36,7 +36,7 @@ p95 instead of the average: 199 fast searches and one 30-second search still ave
 | Artifact | `BookingService.Reserve` and the reservation store |
 | Response | One guest of each pair is Confirmed; the other gets Unavailable |
 | Measure | Exactly 1 Confirmed reservation per pair (100 in total); 0 double bookings |
-| Checked in | P09: met for one pair. The race tool gives one 201 and one 409 on one instance and on two, the database refuses an overlapping `INSERT` from psql, and two tests keep it (`interleaving.md`, ADR-003). Before P09 the same pair gave 2 Confirmed reservations. The run with 100 pairs is left for the load tests (P23) |
+| Checked in | P09: met for one pair. The race tool gives one 201 and one 409 on one instance and on two, the database refuses an overlapping `INSERT` from psql, and two tests keep it (`interleaving.md`, ADR-003). Before P09 the same pair gave 2 Confirmed reservations. P11 found a gap in the response: a pair sent at exactly the same instant could deadlock inside the constraint, and the loser got a 500 instead of Unavailable (still one Confirmed reservation). A deadlocked INSERT is now tried once more: eight simultaneous pairs, 6 deadlocks, 8 × 201 and 8 × 409 (`retry-trace.md`). The run with 100 pairs is left for the load tests (P23) |
 
 ## S3 · Availability: a failed message keeps the booking
 

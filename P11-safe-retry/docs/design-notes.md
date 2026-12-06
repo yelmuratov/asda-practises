@@ -578,3 +578,28 @@ It also lists what I rejected: looking for a matching booking, telling clients n
 
 Writing it showed that `openapi.yaml` already promised a 24-hour lifetime that nothing enforced. I added the cleanup rather than drop the promise: `PostgresIdempotencyStore.DeleteOlderThan` runs on a timer when the app starts and every hour. A failed cleanup is only logged, because an exception on a timer thread would stop the app. On the database, with a 25-hour-old key and a 23-hour-old key planted by hand, starting the app printed "Idempotency keys older than 24 hours deleted: 1", and the 23-hour one stayed. 27 green.
 
+## After
+
+Run on 2026-12-06 at 09:47:
+- Checks: 29 passed, 0 failed (9 behaviour, 3 architecture, 11 API, 4 queue, 2 retry), three runs in a row. The API tests added for P11: same key twice, reused key (422), two keys make two bookings, and a retry repeats `notificationFailed`. Breaking the replay to always say `false` failed exactly the last one.
+- `--demo` prints the same nine lines as Before; `--race` prints "Only one guest has R7."
+- A retry after a lost answer: 201 with the first body, byte for byte (was 409 for Maya's own room). The same key on another room: 422. On two instances: the same R361 from both.
+- Two bookings of one room at the same instant: 201 and 409 (was sometimes 201 and 500).
+
+I also updated R2 in `requirements.md` (sending a booking again) and S2 in `quality-scenarios.md` (the deadlock).
+
+## Check and hand-over
+
+Checked on 2026-12-06 against the P11 checklist:
+
+- [x] The Step 1 test passes: two identical requests with one key get the same 201, and one booking exists.
+- [x] A reused key is refused: the same key with a different room answers 422.
+- [x] Two different keys make two bookings (test `Two_different_keys_make_two_bookings`).
+- [x] A request with no `Idempotency-Key` still works: every P07–P10 API test sends none and passes unchanged.
+- [x] `--demo` and `--race` behave as before.
+- [x] `docs/adr-005-idempotent-booking.md`: Context, Decision, Consequences, Rejected, and Revisit when.
+- [x] `db/init.sql` has `idempotency_keys` (checked on a throwaway container); `openapi.yaml` is 1.3.0.
+- [x] `docs/retry-trace.md`: my own runs for every step, the deadlock, and two instances.
+
+PostgreSQL and Redis are stopped with `docker compose down` (without `-v`), so P12 starts from this data. The folder is pushed to GitHub.
+
