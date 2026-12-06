@@ -621,3 +621,7 @@ As in P11, I did not run `docker compose down -v`: it would delete the volume al
 
 The three checks passed: `streaming | async`, `pg_is_in_recovery = t`, and an `INSERT` on the replica refused as read-only. Both servers held 248 reservations and 8 keys. A throwaway container started with only `db/init.sql` created the slot and the 3 tables. 29 green: the app does not use the replica yet (`replica-lag.md`).
 
+## Measuring the lag (Step 2)
+
+Three bursts of 200 000 rows: the replica had the last row 141, 126 and 89 ms after the commit, and was 16–32 MB behind straight after. A single row took 1–3 ms. I timed them with a loop on the replica watching for the last row by primary key, against the same host clock as the primary's commit time. Doing it that way, rather than only reading `pg_stat_replication`, showed that `replay_lag` straight after a burst (225–356 ms) overstated the real wait; the sheet expected it to show the old quiet value. `bytes_behind` is the number to trust right after a write. My first run read the two columns in a second `docker compose exec`, about 100 ms later, and saw 0 bytes behind every time; reading them in the same session as the INSERT fixed that. Table in `replica-lag.md`.
+
