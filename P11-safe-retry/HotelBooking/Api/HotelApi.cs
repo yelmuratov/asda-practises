@@ -127,9 +127,18 @@ public static class HotelApi
             {
                 if (key is null) return ToHttp(service.Reserve(guest, room, new DateRange(start, end)));
 
-                // 1. Claim the key, in the same transaction as the booking. Step 3: a key used before fails here.
-                keys.Claim(key, hash);
-                // 2. Book exactly as P10 did.
+                // 1. Claim the key, in the same transaction as the booking.
+                var claim = keys.Claim(key, hash);
+                if (!claim.Claimed)
+                {
+                    // Seen before: do not book again, answer what the first attempt was answered.
+                    // In PostgreSQL a claimed key is only visible once its booking is committed (a second
+                    // claim waits for the first transaction), so it always names a reservation.
+                    if (claim.StoredReservationId is not { } storedId)
+                        throw new InvalidOperationException($"The key {key} is claimed but names no booking.");
+                    return ToHttp(new BookingResult("Accepted", storedId, claim.StoredNotificationFailed));
+                }
+                // 2. A new key: book exactly as P10 did.
                 var booking = service.Reserve(guest, room, new DateRange(start, end));
                 // 3. Store the answer under the key, or give the key back if the booking was refused.
                 if (booking is { Outcome: "Accepted", ReservationId: { } id }) keys.Complete(key, id, booking.NotificationFailed);

@@ -16,8 +16,8 @@ public class InMemoryIdempotencyStore : IIdempotencyStore
     {
         lock (_gate)
         {
-            // Step 3: a repeated key is an error here, as the duplicate key is in PostgreSQL. Step 4 answers it.
-            if (_keys.ContainsKey(key)) throw new InvalidOperationException($"The idempotency key {key} is already claimed.");
+            if (_keys.TryGetValue(key, out var stored))
+                return new KeyClaim(false, stored.RequestHash, stored.ReservationId, stored.NotificationFailed);
             _keys[key] = new Entry(requestHash, null, false);
             return new KeyClaim(true);
         }

@@ -543,3 +543,9 @@ I did not run `docker compose down -v`: it deletes the volume every practice fol
 
 Before the transaction went in I found a deadlock left from P09: two INSERTs for one room at exactly the same moment wait for each other inside the exclusion constraint, and one of them got a 500 instead of a 409. `PostgresReservationStore.Save` now retries a deadlocked INSERT once. It finds `40P01` anywhere in the exception chain, because EF Core wraps errors it considers transient. Eight simultaneous pairs: 6 deadlocks, 8 × 201 and 8 × 409, no 500. 23 passed, 1 failed (the Step 1 test).
 
+## Answering the retry (Step 4)
+
+The duplicate-key error now means "this request was seen before". `PostgresIdempotencyStore.Claim` catches exactly 23505 on `idempotency_keys_pkey`, the way P09 catches 23P01 on its constraint by name. It detaches the refused row (EF Core has already rolled back to its savepoint) and reads what is stored under the key. The endpoint answers that through the same `ToHttp` as a new booking, so the body is the same byte for byte: the id, and `notificationFailed` as the first answer had it. The in-memory store returns the same claim from its dictionary. 24 green: the Step 1 test passes.
+
+On the real app (`retry-trace.md`): a lost reply and a retry got R355 twice with identical bodies, with one reservation and one key row. A retry sent while the first attempt was still running waited about 1.1 s behind the primary key, then got the same R356. A retry of a booking whose email the full queue had refused said `notificationFailed: true` again and queued nothing.
+

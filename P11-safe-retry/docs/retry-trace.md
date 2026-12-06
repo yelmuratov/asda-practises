@@ -79,3 +79,47 @@ Each INSERT put its row into the constraint's index, then found the other's unco
 ```
 
 Six of the eight pairs deadlocked, and every one ended as a clean 201 and 409.
+
+## The retry answered
+
+A duplicate key is now the signal, not an error. `PostgresIdempotencyStore.Claim` catches exactly 23505 on `idempotency_keys_pkey`, reads the row stored under the key, and the endpoint answers with it through the same `ToHttp` as a new booking. Nothing is booked twice, and no second email is queued.
+
+**A lost reply, then a retry** (Maya, R7, 12–14 October 2027, key `k-7f3a`):
+
+```text
+first: 201 after 0.39 s  {"id":"R355","status":"Confirmed","notificationFailed":false}
+retry: 201 after 0.07 s  {"id":"R355","status":"Confirmed","notificationFailed":false}
+the two bodies are identical, byte for byte
+
+  key   | reservation_id | notification_failed
+--------+----------------+---------------------
+ k-7f3a | R355           | f
+
+  id  | guest_name | room |  check_in  |  status
+------+------------+------+------------+-----------
+ R355 | Maya       | R7   | 2027-10-12 | Confirmed
+```
+
+**A retry while the first attempt is still running** (`HOTEL_SLOW_STEP=1`; the phone gives up after 0.3 s and sends again, key `k-c405`):
+
+```text
+first (sent at 0.0 s): 201, done at 1.41 s  {"id":"R356","status":"Confirmed","notificationFailed":false}
+retry (sent at 0.3 s): 201, done at 1.49 s  {"id":"R356","status":"Confirmed","notificationFailed":false}
+identical bodies
+1 reservation(s) for Omar R8 12-14 Oct 2027
+```
+
+The retry's INSERT of the key found it claimed by a transaction that had not finished, so PostgreSQL made it wait about 1.1 s. When the first request committed, the INSERT failed with 23505, and the retry read R356 and answered. The two requests never raced: the primary key put the second one in line behind the first.
+
+**A retry of a booking whose email was refused** (email queue of 1, mail server taking 60 s):
+
+```text
+booking 1 (key k-n1): 201  {"id":"R357","status":"Confirmed","notificationFailed":false}
+booking 2 (key k-n2): 201  {"id":"R358","status":"Confirmed","notificationFailed":false}
+booking 3 (key k-n3): 201  {"id":"R359","status":"Confirmed","notificationFailed":true}
+retry of booking 3, same key k-n3: 201  {"id":"R359","status":"Confirmed","notificationFailed":true}
+identical bodies
+stats: {"notificationsAccepted":2,"notificationsRejected":1,...}
+```
+
+The retry says `notificationFailed: true` because the first answer said so; it is stored under the key. A replay that always said `false` would tell Guest 3 an email is on its way when the queue refused it. `notificationsRejected` stayed 1, so the retry did not try to send the email again.
