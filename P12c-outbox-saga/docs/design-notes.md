@@ -853,3 +853,19 @@ Checks: 39 green (36 − 2 two-phase commit tests + 5 saga tests). Mutations:
 
 Live (`saga-trace.md`): Maya's R384 is done with one charge of 72. Ali's three nights (108 > 100) left R385 Cancelled and compensated, with a declined record, and his 100.00 untouched.
 
+## A later step refused (Step 4)
+
+Decisions:
+- At start, before the app takes a request, `ResumeUnfinished` drives every run in `room_reserved`, `charged` or `compensating` on from its state, with the code a request runs. It prints one `Recovery:` line per run. The relay and the email service start after it, so a note the recovery writes is carried on the usual way.
+- Recovery runs only at start. A refund the card company cannot be reached for stays `compensating` until the next start. That is why the in-tray query is "not `done` and not `compensated`", which shows waiting runs as well as stuck ones. A timer that retries would be the next piece (ADR-008).
+- A run found at `room_reserved` whose card call gets no answer is decided "not booked" (DepositUnconfirmed), with a refund owed in case. Its guest got no answer anyway: their request died with the app.
+- A repeat with the same Idempotency-Key while its booking is unfinished answers 409 BookingInProgress with `Retry-After: 1`. It neither books again nor waits; P11's repeat waited and got 201. Contract 1.6.0 says so.
+- After the demo I put R8 back in service, so the next practice can book it. Nora's card stays closed, and R387 stays stuck in the in-tray, on purpose.
+
+Checks: 40 green (39 + the repeat test). Answering an unfinished run as Booked failed exactly that test.
+
+Live (`saga-trace.md`):
+- Nora's R387: charged, the app killed, R8 out of service and her card closed, then a normal start. "Recovery: R387 was room_reserved, now stuck." Still one charge, R387 Cancelled, and 72 owed by hand.
+- Maya's R388, with an open card: "now compensated", a charge and its refund, and her balance back to 212.00.
+- With no app running, R387's Pending hold made PostgreSQL refuse a booking of R8 typed in psql.
+

@@ -15,8 +15,10 @@
 // P12c: that database is the card company now, and a booking is a saga: hold, charge, confirm (ADR-008).
 // P12c: the confirmation is a note in the outbox, written in the booking's transaction. A relay hands it to
 // the broker (a second Redis on 16380, HOTEL_BROKER_PORT) and the email service sends it, once per note.
-// For the Step 2 experiment only:
+// When the app starts, before it takes a request, it carries on every booking saga a crash left halfway.
+// For the Step 2 and Step 4 experiments only:
 //   HOTEL_CRASH_BEFORE_MARK=1   the app kills itself after the relay published a note, before marking it sent
+//   HOTEL_CRASH_AFTER_CHARGE=1  the app kills itself after the card company took a deposit, before the run says so
 using System.Diagnostics;
 using System.Globalization;
 using HotelBooking.Api;
@@ -152,7 +154,16 @@ void RunApi()
         }
     }
 
-    var saga = new BookingSaga(Hotel, card, roomsChanged: RoomsChanged);
+    // P12c Step 4: the card company has taken the money, and the saga has not written it down yet.
+    static void AfterCharge(string chargeRequest)
+    {
+        if (Environment.GetEnvironmentVariable("HOTEL_CRASH_AFTER_CHARGE") != "1") return;
+        Console.WriteLine($"HOTEL_CRASH_AFTER_CHARGE: {chargeRequest} is charged and the run still says room_reserved - stopping now.");
+        Console.Out.Flush();
+        Process.GetCurrentProcess().Kill();
+    }
+
+    var saga = new BookingSaga(Hotel, card, AfterCharge, RoomsChanged);
 
     // P12: one read, on the database the API asked for. No transaction and nothing to save. If the replica
     // does not answer (stopped, starting, refusing connections), the read is asked again on the primary,
@@ -213,6 +224,12 @@ void RunApi()
 
     // P12c: nothing to drain on the way out any more (P10's Step 6). What is owed is in the outbox and the
     // broker, on disk, and the next start carries it on: a polite stop and a kill leave the same thing behind.
+    // P12c Step 4: before the app takes a single request, every booking a crash left halfway is carried on
+    // from what saga_runs says, by the same code a request runs: a resumed charge is the same charge, with
+    // the same request id. A run the card company cannot be reached for stays as it is, until the next start.
+    foreach (var (reservationId, found, ended) in saga.ResumeUnfinished())
+        Console.WriteLine($"Recovery: {reservationId} was {found}, now {ended}.");
+
     relay.Start();
     emailService.Start();
     app.Lifetime.ApplicationStopping.Register(() =>

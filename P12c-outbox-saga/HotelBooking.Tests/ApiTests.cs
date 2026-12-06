@@ -342,4 +342,24 @@ public class ApiTests
         Assert.Equal(ReservationStatus.Cancelled, store.Find("R101")?.Status);
         Assert.Equal(100, card.Balances["ali@example.com"]); // and no money was taken
     }
+
+    // Stands in for the app dying right after the card company took the money.
+    private class CrashForTest(string message) : Exception(message);
+
+    // P12c Step 4: Maya's first attempt dies after the charge, so her booking is still being made (Pending,
+    // its run at room_reserved). Her phone sends the same booking with the same key: it must not book again,
+    // and there is no answer to repeat yet, so it is told to come back.
+    [Fact]
+    public async Task A_repeat_while_the_booking_is_unfinished_is_told_to_wait()
+    {
+        var (client, store) = await NewClientWithStore(afterCharge: request => throw new CrashForTest(request));
+        await Assert.ThrowsAsync<CrashForTest>(() => client.SendAsync(Booking("k-7f3a", Maya)));
+
+        var repeat = await client.SendAsync(Booking("k-7f3a", Maya));
+
+        Assert.Equal(HttpStatusCode.Conflict, repeat.StatusCode);
+        Assert.Equal("BookingInProgress", await Title(repeat));
+        Assert.Equal("1", repeat.Headers.GetValues("Retry-After").Single());
+        Assert.Equal(1, store.Count); // still the one Pending reservation
+    }
 }
