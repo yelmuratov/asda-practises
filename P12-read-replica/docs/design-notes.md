@@ -661,3 +661,7 @@ The sheet's ADR names a consequence: a search that misses the cache straight aft
 
 The primary is back to asynchronous (`sync_state = async`). Both experiments are in `replica-lag.md`.
 
+## ADR-006 (Step 6)
+
+`adr-006-read-replica.md`, with my numbers. Writes and every read inside a write stay on the primary. The booking page and the search's cache miss go to the replica, except for a client that wrote in the last 5 s (cookie) and for any cache miss in the 5 s after anybody's write (Redis marker). The read falls back to the primary if the replica does not answer, and replication stays asynchronous. The consequences include who may see the hotel behind, the 5 s bet, the undetected hung replica, the lost-primary case, and the guessable ids for S4. Rejected: every read on the primary, waiting for the replica on every commit (measured), carrying the LSN, remembering writers in memory, and accepting the stale cache (measured).
+
