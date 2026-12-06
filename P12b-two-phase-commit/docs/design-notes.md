@@ -771,3 +771,11 @@ Three runs: one after the other 3.3–3.6 ms at the median, two-phase commit 8.1
 - I kept the default 30 s statement timeout. The sheet's app switches it off, so a guest waits until somebody finishes the promise. With 30 s each guest gets an answer and the app gets its connection back. Neither frees the room or the money: Omar got 500 and Maya 503, both at 30 s, and both promises were still there. Maya's 503 says the payments database "did not answer", which is wrong here: it was a lock wait. A 503 that names the stuck promise would need a lock timeout on the deposit, kept apart from "not answering".
 - Omar tried again. I read `decisions` (R376 commit) and ran `COMMIT PREPARED` on the hotel, and 0.15 s later his request answered 409. Then `COMMIT PREPARED` on payments: Maya 356.00, nothing prepared on either side.
 
+## ADR-007 (Step 6)
+
+`adr-007-two-phase-commit.md`, with my numbers.
+- Context: the deposit in the payments database, and R901, the booking with no payment.
+- Decision: the coordinator's order (deposit, booking, two PREPAREs, the decision, two COMMIT PREPAREDs); abort on a no; nothing undone after the decision; only the booking uses it; the settings; no refund on cancel yet.
+- Consequences: what a no and a crash measured; 5 ms and the locks held for the whole exchange; the stuck promise and that nothing finishes it by itself; what the 30 s timeout does and does not do; the ten slots; the email sent before the commit.
+- Rejected: one after the other, one database, a saga, no statement timeout, and the deposit rule in `BookingService`.
+
