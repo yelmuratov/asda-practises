@@ -1,0 +1,100 @@
+# The hotel booking app's databases, cache and broker: PostgreSQL 18 (a primary and, since P12, a replica;
+# since P12b also the payments database) and Redis 8 (the cache and, since P12c, the message broker) in Docker.
+#   docker compose up -d --wait   start it in the background and wait until the replica is ready
+#   docker compose down           stop it, keep the data
+#   docker compose down -v        stop it and delete the data
+# "name" fixes the project name, so every practice folder (P07, P08, ...) uses the same PostgreSQL volume.
+name: hotel-booking
+
+services:
+  db:
+    image: postgres:18-alpine
+    # P12: pg_hba.conf lets the replica in; the replication slot keeps at most 1 GB of changes for a stopped replica.
+    # P12b: up to 10 prepared transactions (promises) at a time. The default, 0, refuses PREPARE TRANSACTION.
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB -c max_prepared_transactions=10
+    environment:
+      POSTGRES_DB: hotel
+      POSTGRES_USER: hotel
+      POSTGRES_PASSWORD: hotel   # for this laptop only
+    ports:
+      # Port 5432 is taken on this laptop, so PostgreSQL is published on 15432, and only on 127.0.0.1.
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro   # runs once, when the database is first created
+      - ./db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro         # P12: who may connect, and how
+      - hotel-data:/var/lib/postgresql                          # the data survives a restart
+
+  # P12: a second PostgreSQL that copies every change db commits, and only answers reads.
+  replica:
+    image: postgres:18-alpine
+    user: postgres
+    environment:
+      PGPASSWORD: hotel   # for pg_basebackup and the stream of changes; this laptop only
+    command:
+      - bash
+      - -c
+      - |
+        # First start only: copy the whole database from db, then follow it for ever after.
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          until pg_basebackup -h db -U hotel -D "$$PGDATA" -R -X stream -S replica --checkpoint=fast; do
+            echo "waiting for db..."; rm -rf "$$PGDATA"; sleep 1
+          done
+        fi
+        # P12b: at least as many prepared transactions as db allows, or the replica stops replaying.
+        exec postgres -c max_prepared_transactions=10
+    ports:
+      - "127.0.0.1:15433:5432"   # beside the primary's 15432
+    depends_on:
+      - db
+    healthcheck:
+      test: pg_isready -U hotel -d hotel
+      interval: 1s
+      retries: 120
+    volumes:
+      - replica-data:/var/lib/postgresql
+
+  # P12b: the payments database. Not a copy of db: a different database, holding the guests' money,
+  # that commits on its own. The same image as db, so nothing new is downloaded.
+  payments:
+    image: postgres:18-alpine
+    command: postgres -c max_prepared_transactions=10
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: hotel
+      POSTGRES_PASSWORD: hotel   # for this laptop only
+    ports:
+      - "127.0.0.1:15434:5432"   # beside db's 15432 and the replica's 15433
+    healthcheck:
+      test: pg_isready -U hotel -d payments
+      interval: 1s
+      retries: 120
+    volumes:
+      - ./db/payments.sql:/docker-entrypoint-initdb.d/payments.sql:ro   # runs once, when the database is first created
+      - payments-data:/var/lib/postgresql
+
+  cache:
+    image: redis:8-alpine
+    ports:
+      # P08: copies of search answers, nothing that must survive, so no volume.
+      # Port 6379 is taken on this laptop, so Redis is published on 16379, and only on 127.0.0.1.
+      - "127.0.0.1:16379:6379"
+
+  # P12c: the message broker. A second Redis, kept apart from the cache: the cache may forget, the broker
+  # may not. appendfsync always: a note is on disk before Redis says it has it. The same image as the cache.
+  broker:
+    image: redis:8-alpine
+    command: redis-server --appendonly yes --appendfsync always
+    ports:
+      - "127.0.0.1:16380:6379"   # beside the cache's 16379
+    healthcheck:
+      test: redis-cli ping
+      interval: 1s
+      retries: 30
+    volumes:
+      - broker-data:/data
+
+volumes:
+  hotel-data:
+  replica-data:
+  payments-data:
+  broker-data:
