@@ -128,3 +128,55 @@ Omar searches 27-29 Dec:        200  Hotel-Read-From: replica  {"rooms":[{"numbe
 ```
 
 The cache now held the right answer, for Omar and for Maya. Five seconds after the booking, misses went to the replica again. The cost is one more Redis `GET` per cache miss, plus the misses in the 5 s after each booking (about 20 a day) going to the primary. The bet is the same as the cookie's: a replica more than 5 s behind would let an old answer into the cache again.
+
+## When a machine stops
+
+**Experiment 1: stop the replica**, with the replication as built (asynchronous).
+
+```text
+-- replica stopped
+GET /reservations/R362: 200 OK  Hotel-Read-From: primary
+app log: The replica did not answer (Connection refused); reading from the primary.
+Nora books R7 5-7 Jan 2028: 201 in 0.19 s
+ slot_name | active | bytes_kept
+ replica   | f      |        464
+-- replica started again
+   state   | sync_state | bytes_behind
+ streaming | async      |            0
+the replica has Nora's booking: R366 Confirmed
+GET /reservations/R362: 200 OK  Hotel-Read-From: replica
+```
+
+Reads fell back to the primary, bookings never needed the replica, and the slot kept what the stopped replica missed. When it came back it caught up by itself, R366 included, and reads went to it again.
+
+**Experiment 2: make every booking wait for the replica**, then stop it. On the primary, `synchronous_standby_names = '*'` and `synchronous_commit = 'remote_apply'`: a COMMIT is confirmed only once the replica has applied it.
+
+```text
+   state   | sync_state
+ streaming | sync
+Nora books R8 12-14 Jan 2028: 201 in 0.26 s  {"id":"R367",...}
+read at once, no cookie: 200 OK  Hotel-Read-From: replica      <- no read is ever behind
+ Container hotel-booking-replica-1  Stopped
+-- on the primary, while Ali waits:
+ wait_event | state  | query
+ SyncRep    | active | COMMIT
+ alis_bookings
+             0
+Ali books R7 25-27 Jan 2028, key k-ali: 000 in 10.00 s          <- no answer at all
+ Container hotel-booking-replica-1  Started
+ alis_bookings | min
+             1 | R368
+Ali's phone retries with the same key: {"id":"R368","status":"Confirmed","notificationFailed":false} 201 in 0.11 s
+```
+
+While the replica was up, a read without a cookie saw Nora's booking at once: nothing was ever behind. Then the replica stopped, and the next booking could not finish. Ali's COMMIT waited in `SyncRep`, nobody else could see his booking (count 0), and his phone gave up after 10 s. When the replica came back, the COMMIT finished and R368 existed: a booking Ali was never told about. That is P11's lost answer, made by the database this time. His phone's retry with the same key got R368, so P11 is what made it harmless. A statement timeout would not have helped: it covers the INSERT, not the wait after COMMIT.
+
+What waiting costs one single-row commit, five commits each, psql `\timing`, both servers on my laptop:
+
+| Setting | Time per commit |
+|---|---|
+| Do not wait for the replica (`local`) | 1.5 – 2.4 ms |
+| Wait until the replica has it on disk (`on`) | 2.7 – 3.6 ms |
+| Wait until the replica has applied it (`remote_apply`) | 3.1 – 3.5 ms |
+
+About a millisecond more on one machine; between two data centres it would be a network round trip more for every booking. The real cost is experiment 2: one stopped replica stops every booking. I put the primary back (`ALTER SYSTEM RESET` for both, `sync_state = async`), which is how P12 leaves the hotel.

@@ -653,3 +653,11 @@ The sheet's ADR names a consequence: a search that misses the cache straight aft
 
 `AvailabilityCache.Invalidate` now also sets `availability:written` in Redis for the same 5 s window (before raising the version). While it is there, a search that misses the cache reads the primary. That is read-your-writes for the one reader everybody shares. Test `A_search_right_after_a_booking_does_not_cache_the_replicas_old_answer`: the first search after a booking (no cookie, replica behind) comes from the primary and shows only R8, and so does the cached copy. 34 green; without the marker exactly this test failed. Live, with the replica paused, the search after the booking came from the primary and Redis kept "R8 only", and 6 s later a miss read the replica again (`replica-lag.md`).
 
+## When a machine stops (Step 5)
+
+- Replica stopped, as built: reads fell back to the primary (`Connection refused` in the log), and a booking took 0.19 s. The slot kept the missed changes; the restarted replica caught up by itself (R366 included) and took the reads again.
+- Every commit waiting for the replica (`remote_apply`), then the replica stopped: Ali's COMMIT hung in `SyncRep` and his curl gave up after 10 s with no answer. The booking (R368) appeared when the replica came back, without Ali ever being told. His retry with the same `Idempotency-Key` got R368 in 0.11 s, so P11's key is what made that safe.
+- Commit cost: 1.5–2.4 ms without waiting, 2.7–3.6 ms waiting for the replica's disk, 3.1–3.5 ms waiting for it to apply.
+
+The primary is back to asynchronous (`sync_state = async`). Both experiments are in `replica-lag.md`.
+
