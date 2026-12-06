@@ -525,3 +525,11 @@ Run on 2026-12-06 at 09:34, on the unchanged copy of the P10 folder, with Postgr
 
 Test `The_same_key_twice_makes_one_booking_and_returns_the_same_id` sends Maya's booking twice with `Idempotency-Key: k-7f3a` and expects two 201s with the same body and one reservation. Today the retry gets 409 Unavailable for Maya's own room: 1 failed, 23 passed. On the real app the same with curl: R331 then 409, and one row in psql (`retry-trace.md`). The count of reservations is 1 either way, so the test checks the answer, not the count.
 
+## The key table (Step 2)
+
+`idempotency_keys` in `db/init.sql`: `key` is the primary key, then `request_hash`, `reservation_id`, `notification_failed` and `created_at`. Two columns are mine, not the sheet's:
+- `reservation_id` is a foreign key to `reservations`, so the database itself refuses a key that names a booking that was never made.
+- `notification_failed` keeps the rest of the first answer. Since P10 a 201 can say `notificationFailed: true`, and a retry should say the same, not `false`.
+
+I did not run `docker compose down -v`: it deletes the volume every practice folder shares, with all the data from P07–P10. I ran the `CREATE TABLE` on the running database by hand, as P09 did for its constraint. A throwaway container from the same `postgres:18-alpine` image, started with only `db/init.sql`, has the three tables, and it refused a key pointing at R999, which does not exist. Nothing uses the table yet: 23 passed, and the Step 1 test still fails.
+

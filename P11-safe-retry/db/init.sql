@@ -36,3 +36,18 @@ CREATE TABLE reservations (
 CREATE SEQUENCE reservation_ids START 101;
 
 INSERT INTO rooms (number, type) VALUES ('R7', 'Standard'), ('R8', 'Deluxe');
+
+-- P11: one row per booking attempt a client has claimed with an Idempotency-Key header.
+-- key is the PRIMARY KEY, so a second request carrying the same key collides here instead of
+-- booking again, and a second request arriving while the first is still running waits for it.
+-- The row is written in the same transaction as the reservation, so the two exist together or
+-- not at all; the foreign key makes the database refuse a key that names a booking that was
+-- never made. notification_failed is the rest of the first answer (P10), so a retry gets that
+-- answer and not a guess. Keys are kept 24 hours (ADR-005).
+CREATE TABLE idempotency_keys (
+    key                 text PRIMARY KEY,
+    request_hash        text NOT NULL,                        -- md5 of the booking the key was first used for
+    reservation_id      text REFERENCES reservations (id),    -- filled in once the booking is made
+    notification_failed boolean NOT NULL DEFAULT false,
+    created_at          timestamptz NOT NULL DEFAULT now()
+);
