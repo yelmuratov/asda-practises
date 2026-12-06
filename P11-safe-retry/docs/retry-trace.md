@@ -123,3 +123,15 @@ stats: {"notificationsAccepted":2,"notificationsRejected":1,...}
 ```
 
 The retry says `notificationFailed: true` because the first answer said so; it is stored under the key. A replay that always said `false` would tell Guest 3 an email is on its way when the queue refused it. `notificationsRejected` stayed 1, so the retry did not try to send the email again.
+
+## The same key on a different booking
+
+The key `k-7f3a` already stands for R355 (Maya, R7, 12–14 October 2027). The same key on a booking for R8:
+
+```text
+{"title":"IdempotencyKeyReused","status":422,"detail":"This Idempotency-Key was already used for a different booking."}  <- same key k-7f3a, R8 instead of R7: 422
+{"title":"InvalidRequest","status":400,"detail":"Idempotency-Key must be 1 to 100 characters."}  <- empty key: 400
+0 reservation(s) for R8 12-14 Oct 2027, 1 row for k-7f3a, still R355
+```
+
+The hash stored with the key (Maya, R7, the dates) differs from this request's hash (Maya, R8, the same dates), so this is not a retry. The server had two worse options. It could answer R355, and the guest who asked for R8 would be told she has R7. Or it could book R8 under a key that already means R7, and then nobody could say what the key means. A 422 with its own title tells the client's developer exactly what is wrong. Nothing was booked, and the key still names R355.

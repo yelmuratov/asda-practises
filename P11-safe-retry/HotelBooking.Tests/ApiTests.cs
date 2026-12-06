@@ -155,4 +155,21 @@ public class ApiTests
         Assert.Equal(await first.Content.ReadAsStringAsync(), await retry.Content.ReadAsStringAsync());
         Assert.Equal(1, store.Count); // the retry did not book again
     }
+
+    // P11 Step 5: the key k-7f3a was used for R7; the same key on a booking for R8 is refused, not
+    // answered with R7 and not booked.
+    [Fact]
+    public async Task The_same_key_on_a_different_booking_answers_422()
+    {
+        var (client, store) = await NewClientWithStore();
+        var otherRoom = new { guestName = "Maya", guestEmail = "maya@example.com", room = "R8", checkIn = "2026-11-12", checkOut = "2026-11-14" };
+
+        var first = await client.SendAsync(Booking("k-7f3a", Maya));
+        var reused = await client.SendAsync(Booking("k-7f3a", otherRoom));
+
+        Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, reused.StatusCode);
+        Assert.Equal("IdempotencyKeyReused", await Title(reused));
+        Assert.Equal(1, store.Count); // R8 was not booked
+    }
 }

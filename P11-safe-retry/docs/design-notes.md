@@ -549,3 +549,9 @@ The duplicate-key error now means "this request was seen before". `PostgresIdemp
 
 On the real app (`retry-trace.md`): a lost reply and a retry got R355 twice with identical bodies, with one reservation and one key row. A retry sent while the first attempt was still running waited about 1.1 s behind the primary key, then got the same R356. A retry of a booking whose email the full queue had refused said `notificationFailed: true` again and queued nothing.
 
+## A reused key (Step 5)
+
+When the key was seen before but the stored hash differs from this request's hash, the endpoint answers 422 `IdempotencyKeyReused`. It does not answer the old booking, and it does not book under a key that already means something else. Test `The_same_key_on_a_different_booking_answers_422`: k-7f3a for R7, then for R8, gives 422 and one reservation. 25 green. On the real app, k-7f3a (R355) with R8 gave 422 and booked nothing; an empty key gave 400.
+
+`docs/openapi.yaml` is 1.3.0: the optional `Idempotency-Key` header (1–100 characters, kept 24 hours), the replay described under 201, `InvalidRequest` for a bad key under 400, and the new 422. A client that sends no header sees no change. The md5 hash is for catching a client's mistake, not for security, so md5 is enough.
+

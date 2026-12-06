@@ -131,6 +131,11 @@ public static class HotelApi
                 var claim = keys.Claim(key, hash);
                 if (!claim.Claimed)
                 {
+                    // Step 5: the same key on a different booking is a client bug (a key kept after the form
+                    // changed, a retry loop that rebuilds the body). Say so, rather than answer the old booking
+                    // as if it were this one, or book this one under a key that already means something else.
+                    if (claim.StoredHash != hash)
+                        return Problem(422, "IdempotencyKeyReused", "This Idempotency-Key was already used for a different booking.");
                     // Seen before: do not book again, answer what the first attempt was answered.
                     // In PostgreSQL a claimed key is only visible once its booking is committed (a second
                     // claim waits for the first transaction), so it always names a reservation.

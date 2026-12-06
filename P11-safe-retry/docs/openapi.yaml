@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel booking API
-  version: 1.2.0
+  version: 1.3.0
   description: >-
     Search the free rooms for a stay, book a room, and cancel a reservation.
     Dates are half-open: checkOut is the day the guest leaves, and that night is not booked.
@@ -71,6 +71,19 @@ paths:
     post:
       operationId: reserve
       summary: Book a room for a stay
+      description: >-
+        Since 1.3.0 a client may send an Idempotency-Key, made once when the guest presses Book and sent
+        unchanged on every attempt at that booking. Then a booking can be sent again safely when its answer
+        was lost: a repeat with the same key and the same body books nothing and gets the first 201 again.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string, minLength: 1, maxLength: 100 }
+          example: k-7f3a
+          description: >-
+            One value per booking intention, the same on every attempt. Without it the endpoint behaves as in 1.2.0.
+            Keys are kept for 24 hours; a repeat after that is treated as a new booking.
       requestBody:
         required: true
         content:
@@ -79,7 +92,9 @@ paths:
             example: { guestName: Maya, guestEmail: maya@example.com, room: R7, checkIn: "2026-11-12", checkOut: "2026-11-14" }
       responses:
         "201":
-          description: Booked. The id names the new reservation.
+          description: >-
+            Booked. The id names the new reservation. A repeat with the same Idempotency-Key and the same
+            body gets this answer again, byte for byte, and books nothing.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Reservation" }
@@ -90,9 +105,13 @@ paths:
             InvalidRequest when the body is not JSON (or not sent as application/json) or a field is missing, empty or not text.
             InvalidDates when a date is not written like 2026-11-12 or checkOut is not after checkIn.
             UnknownRoom when the hotel has no room with that number.
+            InvalidRequest also when Idempotency-Key is empty or longer than 100 characters.
         "409":
           $ref: "#/components/responses/Problem"
           description: Unavailable when the room is already booked for at least one night of the stay.
+        "422":
+          $ref: "#/components/responses/Problem"
+          description: IdempotencyKeyReused when the Idempotency-Key was already used for a different booking (another guest, room or date).
   /reservations/{id}:
     delete:
       operationId: cancel
