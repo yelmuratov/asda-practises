@@ -757,3 +757,9 @@ Live (`two-databases.md`): Nora 201 (R370); Ali 402 with 100.00 untouched; payme
 
 One thing I noticed: the 201 handler queues the confirmation email and invalidates the cache before the unit of work commits. So a booking that the coordinator aborts can still send an email, and its guest gets the read-your-writes cookie. The cookie and the cache only cost a few primary reads. The email is wrong, and ADR-007 names it.
 
+## What a promise costs (Step 4)
+
+`tools/commit-cost.cs` does one row in each database 200 times each way, taking turns, after 20 to warm up, on scratch tables it drops at the end. It gets Npgsql through `#:project` on the app, so nothing was downloaded. In the two-phase way both INSERTs come before both PREPAREs, the order the app uses.
+
+Three runs: one after the other 3.3–3.6 ms at the median, two-phase commit 8.1–8.7 ms: 4.8–5.1 ms more, about 2.4 times. That is five waits for the disk instead of two. The bigger cost is that both databases hold their locks for the whole exchange (`two-phase-cost.md`). Afterwards nothing was left prepared and no scratch table was left.
+
