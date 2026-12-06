@@ -41,6 +41,7 @@ Proof: Maya cancels R101: True, then Free rooms 12-14 Nov: R7, R8
 A booking can be looked up by its id.
 Check: R101 → Maya, R7, 12–14 November, Confirmed.
 Proof (indirect): Maya cancels R101: True. Cancel finds R101 by its id with ReservationStore.Find("R101") before cancelling it. The demo does not print the booking's details, so the full view line is not shown yet.
+Since P12 the booking page shows it directly: `GET /reservations/R101` → `{"id":"R101","room":"R7","checkIn":"2026-11-12","checkOut":"2026-11-14","status":"Confirmed"}` (test `A_booking_can_be_read_back`). It leaves out Maya's name and email on purpose, because ids are easy to guess (S4). It may be answered by the replica a moment behind, except for the guest who has just booked or cancelled (ADR-006).
 
 ## R6 · Failed message
 If the confirmation cannot be sent, the booking stays saved and Accepted, and the failure is reported.

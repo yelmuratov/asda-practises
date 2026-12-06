@@ -180,3 +180,15 @@ What waiting costs one single-row commit, five commits each, psql `\timing`, bot
 | Wait until the replica has applied it (`remote_apply`) | 3.1 – 3.5 ms |
 
 About a millisecond more on one machine; between two data centres it would be a network round trip more for every booking. The real cost is experiment 2: one stopped replica stops every booking. I put the primary back (`ALTER SYSTEM RESET` for both, `sync_state = async`), which is how P12 leaves the hotel.
+
+## Two copies of the app
+
+The cookie is on the guest's side, so it works whichever copy of the app answers. With the replica's replay paused, Maya booked on the copy on 5080 and refreshed on the copy on 5081:
+
+```text
+Maya books R8 3-5 Feb 2028 on 5080: 201 {"id":"R369","status":"Confirmed","notificationFailed":false}
+her refresh on 5081, with the cookie: 200 OK         Hotel-Read-From: primary  {"id":"R369",...,"status":"Confirmed"}
+anybody on 5081, no cookie:           404 Not Found  Hotel-Read-From: replica  There is no reservation R369.
+```
+
+At the end both servers had 256 reservations (highest R369) and 9 keys; the replica was streaming, `async`, 0 bytes behind, and not paused.

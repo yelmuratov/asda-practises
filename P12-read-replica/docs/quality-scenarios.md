@@ -22,7 +22,7 @@ A quality scenario turns a wish ("fast", "reliable") into a situation that can b
 | Artifact | The free-room search (`BookingService.FindFreeRooms`) |
 | Response | Every guest gets the correct list of free rooms |
 | Measure | p95 response ≤ 1 second (190 of the 200 searches answer within 1 second); 0 wrong lists |
-| Checked in | P08 (cache) and P23 (load test) |
+| Checked in | P08 (cache) and P23 (load test). P12 found a way to break "0 wrong lists": a search that missed the cache straight after a booking read the replica before it had the booking, and Redis kept that list (R7 free) for 30 s, even for the guest who had just booked R7. A marker in Redis now sends those misses to the primary for 5 s after any booking or cancel; the first search after a booking now lists R8 only (`replica-lag.md`, ADR-006). Searches that miss the cache now read the replica, which takes them off the primary |
 
 p95 instead of the average: 199 fast searches and one 30-second search still average under 1 second, so the average hides the slow guest.
 
@@ -60,7 +60,7 @@ p95 instead of the average: 199 fast searches and one 30-second search still ave
 | Artifact | The "view a booking" request (R5) |
 | Response | Every attempt is refused; only the guest's own reservations are shown |
 | Measure | 0 of the 100 attempts show a reservation to the wrong guest |
-| Checked in | P21. Not testable today: version 1 has no logins, so anyone who knows an id can look it up |
+| Checked in | P21. Not testable today: version 1 has no logins, so anyone who knows an id can look it up. Since P12 that is a real page: `GET /reservations/{id}` shows room, dates and status to anyone who guesses an id. It shows no name or email, which keeps what a guess reveals small until P21 |
 
 ## S5 · Modifiability: SMS confirmations
 

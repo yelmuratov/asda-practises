@@ -665,3 +665,27 @@ The primary is back to asynchronous (`sync_state = async`). Both experiments are
 
 `adr-006-read-replica.md`, with my numbers. Writes and every read inside a write stay on the primary. The booking page and the search's cache miss go to the replica, except for a client that wrote in the last 5 s (cookie) and for any cache miss in the 5 s after anybody's write (Redis marker). The read falls back to the primary if the replica does not answer, and replication stays asynchronous. The consequences include who may see the hotel behind, the 5 s bet, the undetected hung replica, the lost-primary case, and the guessable ids for S4. Rejected: every read on the primary, waiting for the replica on every commit (measured), carrying the LSN, remembering writers in memory, and accepting the stale cache (measured).
 
+## After
+
+Run on 2026-12-06 at 10:03:
+- Checks: 34 passed, 0 failed (9 behaviour, 3 architecture, 16 API, 4 queue, 2 retry), three runs in a row. The five API tests added for P12: the booking page, her own booking while the replica is behind, someone without a cookie, the end of the window, and the search cache after a booking. Breaking the cookie router failed exactly the two that depend on it; removing the cache marker failed exactly the cache test.
+- `--demo` prints the same nine lines as Before; `--race` prints "Only one guest has R7."
+- Two copies of the app: Maya booked R369 on 5080 with the replica paused; her refresh on 5081 came from the primary (200), anybody else's from the replica (404).
+
+I also updated R5 in `requirements.md` (the booking page shows it directly now), S1 in `quality-scenarios.md` (a wrong list for 30 s found and fixed) and S4 (the booking page shows room and dates to anyone with an id).
+
+## Check and hand-over
+
+Checked on 2026-12-06 against the P12 checklist:
+
+- [x] The replica streams: `pg_stat_replication` shows `streaming`, `async`, 0 bytes behind.
+- [x] A guest sees her own booking: with replay paused, a read with the booking's cookie answers 200 from the primary.
+- [x] Everybody else reads the replica: the same read with no cookie answers 404 from the replica while it is paused.
+- [x] The window ends: after 5 s the cookie no longer sends the read to the primary (test at 4.9 s and 5.1 s; live at 6 s).
+- [x] A stopped replica does not stop the app: reads answered from the primary, a booking took 0.19 s.
+- [x] The primary does not wait for the replica: `sync_state = async`, `synchronous_commit = on`, `synchronous_standby_names` empty, `postgresql.auto.conf` empty.
+- [x] `docs/replica-lag.md` and `docs/adr-006-read-replica.md`: my measurements, the two experiments, the stale cache before and after, and Context, Decision, Consequences, Rejected and Revisit when.
+- [x] `openapi.yaml` is 1.4.0; `db/init.sql` creates the slot, and `db/pg_hba.conf` lets the replica connect.
+
+`docker compose ps` showed db, cache and replica up (replica healthy). Then all three were stopped with `docker compose down` (without `-v`), so P12b starts from this data: both volumes are kept, and the replica comes back as a replica.
+
