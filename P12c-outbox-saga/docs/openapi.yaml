@@ -82,6 +82,9 @@ paths:
         Since 1.3.0 a client may send an Idempotency-Key, made once when the guest presses Book and sent
         unchanged on every attempt at that booking. Then a booking can be sent again safely when its answer
         was lost: a repeat with the same key and the same body books nothing and gets the first 201 again.
+        Since 1.6.0 a booking is made in three steps that each commit on their own: the room is held (status
+        Pending), the deposit is taken by the card company, and the booking is confirmed. A booking that is
+        not made leaves its reservation Cancelled, never Pending. Cancelled also means "never confirmed".
       parameters:
         - name: Idempotency-Key
           in: header
@@ -119,19 +122,33 @@ paths:
           $ref: "#/components/responses/Problem"
           description: >-
             DepositDeclined when the guest's account cannot pay the deposit: 30% of the stay's price, 120 EUR
-            a night (since 1.5.0). Nothing is booked and nothing is taken.
+            a night (since 1.5.0). Nothing is booked and nothing is taken. Since 1.6.0 it is the card company
+            that declines, and the same request with the same Idempotency-Key later is a new attempt.
         "409":
           $ref: "#/components/responses/Problem"
-          description: Unavailable when the room is already booked for at least one night of the stay.
+          description: >-
+            Unavailable when the room is already booked, or out of service, for at least one night of the stay
+            (out of service since 1.6.0); nothing was written and nothing was taken.
+            RoomWithdrawn (since 1.6.0) when the room went out of service after the deposit was taken: nothing is
+            booked, and the deposit is refunded (unless the card refuses it; then the hotel owes it and a
+            person deals with it).
+            BookingInProgress (since 1.6.0) when a repeat with the same Idempotency-Key arrives while the first
+            attempt is still being made: send the same request again after Retry-After seconds. In 1.5.0 such
+            a repeat waited and got 201.
+          headers:
+            Retry-After:
+              description: Seconds to wait before sending the same request again (BookingInProgress only).
+              schema: { type: integer, minimum: 1 }
         "422":
           $ref: "#/components/responses/Problem"
           description: IdempotencyKeyReused when the Idempotency-Key was already used for a different booking (another guest, room or date).
         "503":
           $ref: "#/components/responses/Problem"
           description: >-
-            NotBooked when the payments database did not answer, or the two databases could not both promise
-            to commit (since 1.5.0). Nothing is booked and nothing is taken; the same request can be sent again,
-            with the same Idempotency-Key.
+            DepositUnconfirmed (since 1.6.0) when the card company did not answer, so nobody knows whether the
+            deposit was taken. Nothing is booked, and any deposit it took is refunded (at once, or when the app
+            next starts). The same request can be sent again; with the same Idempotency-Key it is a new attempt.
+            NotBooked (1.5.0, two-phase commit) is no longer sent.
   /reservations/{id}:
     get:
       operationId: getReservation
@@ -243,7 +260,12 @@ components:
         room: { type: string, example: R7 }
         checkIn: { type: string, format: date }
         checkOut: { type: string, format: date }
-        status: { type: string, enum: [Confirmed, Cancelled] }
+        status:
+          type: string
+          enum: [Confirmed, Cancelled, Pending]
+          description: >-
+            Pending (since 1.6.0) while the booking is still being made; it holds the room. Cancelled is a
+            cancelled booking or, since 1.6.0, one that was never made (deposit declined, room withdrawn).
     Stats:
       type: object
       required: [searches, databaseQueries, cacheHits, cacheMisses]
@@ -263,7 +285,8 @@ components:
       properties:
         title:
           type: string
-          enum: [Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound, IdempotencyKeyReused, DepositDeclined, NotBooked]
+          enum: [Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound, IdempotencyKeyReused, DepositDeclined, NotBooked,
+            RoomWithdrawn, DepositUnconfirmed, BookingInProgress]
           description: >-
             The name of the error. Clients compare this value; detail is a sentence for people and may change.
             New titles can be added in a later version, so treat a title you do not know as a generic error for

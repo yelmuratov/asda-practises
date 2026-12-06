@@ -8,6 +8,7 @@ using HotelBooking.Payments.Internal;
 using HotelBooking.Reservations;
 using HotelBooking.Reservations.Internal;
 using HotelBooking.Rooms;
+using HotelBooking.Rooms.Internal;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -18,7 +19,7 @@ namespace HotelBooking.Tests;
 // runs the web app inside the test, so they need no running server, no network and no database.
 // P07 wrote four, P08 added two for the cache and P09 one for two bookings at the same moment.
 // P11 adds the ones for a booking sent again with the same Idempotency-Key, P12 the ones for the booking page and the replica,
-// P12b the ones for the deposit.
+// P12b the ones for the deposit. P12c: a booking is a saga, run here over lists.
 public class ApiTests
 {
     private static readonly Room[] Rooms = [new("R7", "Standard"), new("R8", "Deluxe")];
@@ -46,27 +47,33 @@ public class ApiTests
     // replay is paused. Otherwise the replica is the primary's own store, a replica that is never behind,
     // which is what every test before P12 assumes.
     // clock moves the read-your-writes window by hand.
-    // P12b: payments takes the deposits. Without it every deposit is paid, so the tests from before P12b
-    // can book as often as they like.
+    // P12b: payments takes the deposits. P12c: card is the card company, with the four accounts of
+    // db/payments.sql unless a test brings its own; afterCharge runs right after a charge (Step 4's crash).
     private static async Task<(HttpClient Client, InMemoryReservationStore Store)> NewClientWithStore(int slowStepMs = 0,
-        INotificationSender? sender = null, bool replicaIsBehind = false, TimeProvider? clock = null, IPaymentService? payments = null)
+        INotificationSender? sender = null, bool replicaIsBehind = false, TimeProvider? clock = null, ICardCompany? card = null,
+        Action<string>? afterCharge = null)
     {
         var stats = new Stats();
         var store = new InMemoryReservationStore();
-        var service = new BookingService(Rooms, new CountingReservationStore(store, stats), payments ?? new FakePaymentService(),
+        var service = new BookingService(Rooms, new CountingReservationStore(store, stats), new InMemoryFrontDesk(),
             sender ?? new EmailNotificationSender(), slowStepMs);
         var replica = replicaIsBehind
-            ? new BookingService(Rooms, new CountingReservationStore(new InMemoryReservationStore(), stats), new FakePaymentService(), new EmailNotificationSender())
+            ? new BookingService(Rooms, new CountingReservationStore(new InMemoryReservationStore(), stats), new InMemoryFrontDesk(), new EmailNotificationSender())
             : service;
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         var app = builder.Build();
         var keys = new InMemoryIdempotencyStore(); // one for the whole test, as one table serves the whole app
-        HotelApi.Map(app, Rooms,
-            work => work(service, keys), // a list in memory has nothing to save at the end of a request
+        var runs = new InMemorySagaLog();
+        var cache = new AvailabilityCache(new InMemoryKeyValueStore());
+        // A list in memory has nothing to commit, so every saga step simply runs.
+        var saga = new BookingSaga(step => step(new HotelWork(service, keys, runs)), card ?? new InMemoryCardCompany(InMemoryCardCompany.StartingBalances),
+            afterCharge, cache.Invalidate);
+        HotelApi.Map(app, Rooms, saga,
+            work => work(service), // a list in memory has nothing to save at the end of a request
             (wanted, work) => new ReadAnswer(work(wanted == ReadFrom.Primary ? service : replica), wanted),
             new ReadYourWrites(clock ?? TimeProvider.System, TimeSpan.FromSeconds(5)),
-            stats, new AvailabilityCache(new InMemoryKeyValueStore()));
+            stats, cache);
         await app.StartAsync();
         return (app.GetTestClient(), store);
     }
@@ -175,7 +182,7 @@ public class ApiTests
         var omarSameNights = new { guestName = "Omar", guestEmail = "omar@example.com", room = "R7", checkIn = "2026-11-12", checkOut = "2026-11-14" };
         var answers = await Task.WhenAll(client.PostAsJsonAsync("/reservations", Maya), client.PostAsJsonAsync("/reservations", omarSameNights));
         Assert.Equal(new[] { HttpStatusCode.Created, HttpStatusCode.Conflict }, answers.Select(answer => answer.StatusCode).Order());
-        Assert.Equal(1, store.CountConfirmed(Rooms[0], new DateRange(new DateOnly(2026, 11, 12), new DateOnly(2026, 11, 14))));
+        Assert.Equal(1, store.CountHolding(Rooms[0], new DateRange(new DateOnly(2026, 11, 12), new DateOnly(2026, 11, 14))));
     }
 
     // P11 Step 1: Maya's first answer is lost (the test reads it only to compare later) and her
@@ -303,26 +310,27 @@ public class ApiTests
     }
 
     // P12b: a booking takes its deposit from the guest's account. Maya's two nights on R7 cost 240 (120 a
-    // night, Rooms); Payments takes 30% of that (card 6): 72.
+    // night, Rooms); Payments takes 30% of that (card 6): 72. P12c: at the card company, under c-R101.
     [Fact]
     public async Task A_booking_takes_the_deposit()
     {
-        var payments = new InMemoryPaymentService(InMemoryPaymentService.StartingBalances);
-        var (client, _) = await NewClientWithStore(payments: payments);
+        var card = new InMemoryCardCompany(InMemoryCardCompany.StartingBalances);
+        var (client, _) = await NewClientWithStore(card: card);
 
         var booked = await client.PostAsJsonAsync("/reservations", Maya); // R7, 12-14 November: two nights
 
         Assert.Equal(HttpStatusCode.Created, booked.StatusCode);
-        Assert.Equal(new Dictionary<string, decimal> { ["R101"] = 72 }, payments.Taken);
-        Assert.Equal(428, payments.Balances["maya@example.com"]); // 500 - 72
+        Assert.Equal(new Dictionary<string, (string, decimal)> { ["c-R101"] = ("charge", 72m) }, card.Charges);
+        Assert.Equal(428, card.Balances["maya@example.com"]); // 500 - 72
     }
 
-    // P12b: a guest who cannot pay the deposit books nothing and pays nothing.
+    // P12b: a guest who cannot pay the deposit books nothing and pays nothing. P12c: the saga held the room
+    // first, so a Cancelled reservation is left as history; nothing holds the room.
     [Fact]
     public async Task A_declined_deposit_books_nothing()
     {
-        var payments = new InMemoryPaymentService(InMemoryPaymentService.StartingBalances);
-        var (client, store) = await NewClientWithStore(payments: payments);
+        var card = new InMemoryCardCompany(InMemoryCardCompany.StartingBalances);
+        var (client, store) = await NewClientWithStore(card: card);
 
         // Ali has 100 EUR. Three nights cost 360, so the deposit is 108.
         var refused = await client.PostAsJsonAsync("/reservations",
@@ -330,7 +338,8 @@ public class ApiTests
 
         Assert.Equal(HttpStatusCode.PaymentRequired, refused.StatusCode);
         Assert.Equal("DepositDeclined", await Title(refused));
-        Assert.Equal(0, store.Count); // no booking was saved
-        Assert.Equal(100, payments.Balances["ali@example.com"]); // and no money was taken
+        Assert.Equal(0, store.CountHolding(Rooms[0], new DateRange(new DateOnly(2026, 11, 12), new DateOnly(2026, 11, 15)))); // the room is free
+        Assert.Equal(ReservationStatus.Cancelled, store.Find("R101")?.Status);
+        Assert.Equal(100, card.Balances["ali@example.com"]); // and no money was taken
     }
 }

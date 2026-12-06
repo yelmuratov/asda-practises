@@ -11,9 +11,8 @@
 //   HOTEL_EMAIL_SECONDS=1   the confirmation email takes 1 s, like a real mail server
 // P11: POST /reservations accepts an Idempotency-Key header (ADR-005); keys older than 24 hours are deleted hourly.
 // P12: reads that may be a moment old go to the replica on 15433 (HOTEL_REPLICA_PORT).
-// P12b: a booking takes its deposit in the payments database on 15434 (HOTEL_PAYMENTS_PORT), and the two
-// commit together with two-phase commit (ADR-007). For the Step 5 experiment only:
-//   HOTEL_CRASH_BETWEEN_PHASES=1   the app kills itself after a decision is written, before either database is told
+// P12b: a booking takes its deposit in the payments database on 15434 (HOTEL_PAYMENTS_PORT).
+// P12c: that database is the card company now, and a booking is a saga: hold, charge, confirm (ADR-008).
 // P12c: the confirmation is a note in the outbox, written in the booking's transaction. A relay hands it to
 // the broker (a second Redis on 16380, HOTEL_BROKER_PORT) and the email service sends it, once per note.
 // For the Step 2 experiment only:
@@ -53,10 +52,11 @@ void RunApi()
     var connection = $"Host=localhost;Port={Environment.GetEnvironmentVariable("HOTEL_DB_PORT") ?? "15432"};Database=hotel;Username=hotel;Password=hotel";
     // P12: the replica, same user and password, beside the primary (HOTEL_REPLICA_PORT overrides it).
     var replicaConnection = $"Host=localhost;Port={Environment.GetEnvironmentVariable("HOTEL_REPLICA_PORT") ?? "15433"};Database=hotel;Username=hotel;Password=hotel";
-    // P12b: the payments database, a second PostgreSQL that commits on its own. Timeout=2 is for
-    // connecting: a stopped payments database refuses the booking in about 2 s instead of hanging it.
-    // Pooling=false gives each request a fresh connection: Npgsql's pool hands out a connection without
-    // checking it, so after the payments database was restarted a pooled one would fail the next booking.
+    // P12b: the payments database, a second PostgreSQL that commits on its own; since P12c the card company.
+    // Timeout=2 is for connecting: a stopped card company answers Unavailable in about 2 s instead of hanging
+    // the booking. Pooling=false gives each call a fresh connection: Npgsql's pool hands out a connection
+    // without checking it, so after the payments database was restarted a pooled one would fail the next call.
+    // The 30 s statement timeout stays, as in P12b.
     var paymentsConnection = $"Host=localhost;Port={Environment.GetEnvironmentVariable("HOTEL_PAYMENTS_PORT") ?? "15434"};Database=payments;Username=hotel;Password=hotel;Timeout=2;Pooling=false";
     builder.Services.AddDbContextFactory<RoomsDb>(options => options.UseNpgsql(connection));
     builder.Services.AddDbContextFactory<ReservationsDb>(options => options.UseNpgsql(connection));
@@ -68,25 +68,8 @@ void RunApi()
     // P12: the same tables on the replica. A second factory, not a second registration: the container
     // holds one factory per DbContext type.
     var replicaDatabases = new PooledDbContextFactory<ReservationsDb>(new DbContextOptionsBuilder<ReservationsDb>().UseNpgsql(replicaConnection).Options);
-    var paymentsDatabases = new PooledDbContextFactory<PaymentsDb>(new DbContextOptionsBuilder<PaymentsDb>().UseNpgsql(paymentsConnection).Options);
-    // P12b: the coordinator's own way in to each database, for the decision and for COMMIT PREPARED: they
-    // never wait for a connection a request is holding. Pooling=false: each statement gets a fresh
-    // connection, so a database that was restarted is simply connected to afresh.
-    var hotelFinishing = NpgsqlDataSource.Create($"{connection};Pooling=false");
-    var paymentsFinishing = NpgsqlDataSource.Create(paymentsConnection);
-    var coordinator = new TwoPhaseCommit(new PostgresDecisionLog(hotelFinishing), BetweenPhases);
-
-    // P12b Step 5: the coordinator dies after the decision is written and before anybody is told. Kill
-    // stops the process at once, the way a crash does: nothing unwinds and nothing more is sent, so both
-    // databases just see their connections disappear.
-    static void BetweenPhases(string transaction)
-    {
-        if (Environment.GetEnvironmentVariable("HOTEL_CRASH_BETWEEN_PHASES") != "1") return;
-        Console.WriteLine($"HOTEL_CRASH_BETWEEN_PHASES: booking-{transaction} and payment-{transaction} are prepared "
-            + "and the decision is written; stopping before either database is told.");
-        Console.Out.Flush();
-        Process.GetCurrentProcess().Kill();
-    }
+    // P12c: the card company. Every call is one transaction of its own there, committed before it answers.
+    var card = new PostgresCardCompany(NpgsqlDataSource.Create(paymentsConnection));
     // The mail server, used only by the email service below (HOTEL_EMAIL_SECONDS makes it slow).
     var email = new EmailNotificationSender(double.Parse(Environment.GetEnvironmentVariable("HOTEL_EMAIL_SECONDS") ?? "0", CultureInfo.InvariantCulture));
 
@@ -119,46 +102,57 @@ void RunApi()
     // P09: the gap between check and save is always there; HOTEL_SLOW_STEP only makes it wide enough to aim at.
     var slowStepMs = int.Parse(Environment.GetEnvironmentVariable("HOTEL_SLOW_STEP") ?? "0") * 1000;
 
-    // One request: a fresh store over its own DbContext, counted for GET /stats; save what changed at the end.
-    // P11: all of it in one transaction, shared by the reservations and the idempotency keys, committed
-    // only when the answer is not an error. A refused booking leaves no key behind, and a crash midway
-    // leaves neither the key nor the booking. An exception rolls back too (the transaction is disposed).
-    // P12b: a second transaction, in the payments database, begun only when a deposit is taken. A request
-    // that changed both databases commits them together or not at all, with two-phase commit (ADR-007).
-    IResult UnitOfWork(Func<BookingService, IIdempotencyStore, IResult> work)
+    // A BookingService on one DbContext: its store counted for GET /stats, the front desk and the outbox on the
+    // same DbContext, so everything it reads and writes is in that DbContext's transaction.
+    (BookingService Service, PostgresReservationStore Store) ServiceOn(ReservationsDb db)
+    {
+        var store = new PostgresReservationStore(db, rooms);
+        return (new BookingService(rooms, new CountingReservationStore(store, stats), new PostgresFrontDesk(db),
+            new OutboxNotificationSender(db), slowStepMs), store);
+    }
+
+    // One request (a cancel): a fresh store over its own DbContext; save what changed at the end. P11: in one
+    // transaction, committed only when the answer is not an error. An exception rolls back too (the
+    // transaction is disposed).
+    IResult UnitOfWork(Func<BookingService, IResult> work)
     {
         using var db = databases.CreateDbContext();
-        using var paymentsDb = paymentsDatabases.CreateDbContext();
         using var transaction = db.Database.BeginTransaction();
-        var store = new PostgresReservationStore(db, rooms);
-        var keys = new PostgresIdempotencyStore(db);
-        var deposits = new PostgresPaymentService(paymentsDb);
-        // P12c: the confirmation goes into the outbox, on this request's own DbContext and transaction.
-        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), deposits, new OutboxNotificationSender(db), slowStepMs), keys);
+        var (service, store) = ServiceOn(db);
+        var result = work(service);
         store.SaveChanges();
-        if (result is IStatusCodeHttpResult { StatusCode: >= 400 })
-        {
-            transaction.Rollback(); // and the payments transaction, if any, when its DbContext is disposed
-            return result;
-        }
-        if (deposits.TakenFor is null)
-        {
-            // A cancel, or a retry answered from its key: only the hotel database changed.
-            transaction.Commit();
-            return result;
-        }
-        // Two databases changed: both promise, the decision is written, both commit. Neither transaction is
-        // committed or rolled back here afterwards: PREPARE TRANSACTION has ended both, and disposing them
-        // is enough. Disposing also rolls back a transaction that was never asked to prepare.
-        var outcome = coordinator.Commit(deposits.TakenFor,
-        [
-            new PostgresParticipant("booking", db.Database.GetDbConnection(), hotelFinishing),
-            new PostgresParticipant("payment", paymentsDb.Database.GetDbConnection(), paymentsFinishing),
-        ]);
-        return outcome == Outcome.Aborted
-            ? HotelApi.Problem(503, "NotBooked", "The two databases could not both promise to commit, so nothing was booked.")
-            : result;
+        if (result is IStatusCodeHttpResult { StatusCode: >= 400 }) transaction.Rollback();
+        else transaction.Commit();
+        return result;
     }
+
+    // P12c: one step of the booking saga is one hotel transaction: the reservations, the keys and saga_runs on
+    // one DbContext. Committed when step returns; an exception rolls all of it back when the DbContext is disposed.
+    void Hotel(Action<HotelWork> step)
+    {
+        using var db = databases.CreateDbContext();
+        using var transaction = db.Database.BeginTransaction();
+        var (service, store) = ServiceOn(db);
+        step(new HotelWork(service, new PostgresIdempotencyStore(db), new PostgresSagaLog(db)));
+        store.SaveChanges();
+        transaction.Commit();
+    }
+
+    // P12c: the search cache must not decide a booking. A step has already committed when this runs, so a cache
+    // that cannot be reached is said and skipped: the copy it could not drop expires by itself within 30 s.
+    void RoomsChanged()
+    {
+        try
+        {
+            cache.Invalidate();
+        }
+        catch (Exception error) when (error is RedisException or RedisTimeoutException)
+        {
+            Console.WriteLine("Search cache: not emptied - a search can be up to 30 seconds old.");
+        }
+    }
+
+    var saga = new BookingSaga(Hotel, card, roomsChanged: RoomsChanged);
 
     // P12: one read, on the database the API asked for. No transaction and nothing to save. If the replica
     // does not answer (stopped, starting, refusing connections), the read is asked again on the primary,
@@ -179,15 +173,12 @@ void RunApi()
         return new ReadAnswer(ReadOn(databases, work), ReadFrom.Primary);
     }
 
-    // P12b: a read never takes a deposit, so it gets a payment service with no accounts, which would decline any.
-    var noDeposits = new InMemoryPaymentService(new Dictionary<string, decimal>());
-
+    // A read never books, so it never writes a note (on the replica it could not). The front desk is read
+    // from the same database as the reservations.
     IResult ReadOn(IDbContextFactory<ReservationsDb> factory, Func<BookingService, IResult> work)
     {
         using var db = factory.CreateDbContext();
-        var store = new PostgresReservationStore(db, rooms);
-        // A read never books, so it never writes a note (on the replica it could not).
-        return work(new BookingService(rooms, new CountingReservationStore(store, stats), noDeposits, new OutboxNotificationSender(db)));
+        return work(ServiceOn(db).Service);
     }
 
     // Npgsql's errors, wherever EF Core has wrapped them: a refused connection, "the database system is starting up".
@@ -200,7 +191,7 @@ void RunApi()
 
     var ownWrites = new ReadYourWrites(TimeProvider.System, writeWindow);
 
-    HotelApi.Map(app, rooms, UnitOfWork, Reads, ownWrites, stats, cache, notificationCounters: true);
+    HotelApi.Map(app, rooms, saga, UnitOfWork, Reads, ownWrites, stats, cache, notificationCounters: true);
 
     // P11: idempotency keys are kept 24 hours, far longer than any client keeps retrying, then deleted:
     // once when the app starts and every hour after, so a key lives 24 to 25 hours. A failed cleanup is
@@ -237,14 +228,16 @@ void RunDemo()
     // The one place that chooses the real store and sender (the composition root).
     var store = new InMemoryReservationStore();
     var email = new EmailNotificationSender();
-    // P12b: the deposits come from the four accounts in a dictionary.
-    var service = new BookingService(catalog.All(), store, new InMemoryPaymentService(InMemoryPaymentService.StartingBalances), email);
+    var service = new BookingService(catalog.All(), store, new InMemoryFrontDesk(), email);
+    // P12c: a booking is a saga. In lists: every step runs straight away, and the card company holds the
+    // four accounts in a dictionary.
+    var saga = InMemorySaga(service, new InMemoryCardCompany(InMemoryCardCompany.StartingBalances));
 
     Console.WriteLine($"Free rooms 12-14 Nov: {Names(service.FindFreeRooms(Nov(12, 14)))}");
-    Console.WriteLine($"Maya books R7 12-14 Nov: {service.Reserve(maya, r7, Nov(12, 14))}");
-    Console.WriteLine($"Omar books R7 13-15 Nov: {service.Reserve(omar, r7, Nov(13, 15))}");
-    Console.WriteLine($"Nora books R7 14-16 Nov: {service.Reserve(nora, r7, Nov(14, 16))}");
-    Console.WriteLine($"Omar books R8 15-15 Nov: {service.Reserve(omar, r8, Nov(15, 15))}");
+    Console.WriteLine($"Maya books R7 12-14 Nov: {saga.Book(maya, r7, Nov(12, 14))}");
+    Console.WriteLine($"Omar books R7 13-15 Nov: {saga.Book(omar, r7, Nov(13, 15))}");
+    Console.WriteLine($"Nora books R7 14-16 Nov: {saga.Book(nora, r7, Nov(14, 16))}");
+    Console.WriteLine($"Omar books R8 15-15 Nov: {saga.Book(omar, r8, Nov(15, 15))}");
     Console.WriteLine($"Free rooms 12-14 Nov: {Names(service.FindFreeRooms(Nov(12, 14)))}");
     Console.WriteLine($"Maya cancels R101: {service.Cancel("R101")}");
     Console.WriteLine($"Free rooms 12-14 Nov: {Names(service.FindFreeRooms(Nov(12, 14)))}");
@@ -255,14 +248,14 @@ void RunRace()
 {
     var store = new InMemoryReservationStore();
     // Every request now waits half a second between the check and the save.
-    var service = new BookingService(catalog.All(), store, new InMemoryPaymentService(InMemoryPaymentService.StartingBalances),
-        new EmailNotificationSender(), slowStepMs: 500);
+    var service = new BookingService(catalog.All(), store, new InMemoryFrontDesk(), new EmailNotificationSender(), slowStepMs: 500);
+    var saga = InMemorySaga(service, new InMemoryCardCompany(InMemoryCardCompany.StartingBalances));
     var stay = Nov(12, 14);
-    BookingResult? mayaResult = null, omarResult = null;
+    SagaAnswer? mayaResult = null, omarResult = null;
 
     Console.WriteLine("Maya and Omar both book R7 for 12-14 Nov at the same moment...");
-    var mayaRequest = new Thread(() => mayaResult = service.Reserve(maya, r7, stay));
-    var omarRequest = new Thread(() => omarResult = service.Reserve(omar, r7, stay));
+    var mayaRequest = new Thread(() => mayaResult = saga.Book(maya, r7, stay));
+    var omarRequest = new Thread(() => omarResult = saga.Book(omar, r7, stay));
     mayaRequest.Start();
     Thread.Sleep(100); // Omar presses Book 0.1 s after Maya
     omarRequest.Start();
@@ -271,11 +264,19 @@ void RunRace()
 
     Console.WriteLine($"Maya: {mayaResult}");
     Console.WriteLine($"Omar: {omarResult}");
-    var confirmed = store.CountConfirmed(r7, stay);
-    Console.WriteLine($"Confirmed reservations for R7 on 12-14 Nov: {confirmed}");
-    Console.WriteLine(confirmed > 1
+    var holding = store.CountHolding(r7, stay);
+    Console.WriteLine($"Reservations holding R7 on 12-14 Nov: {holding}");
+    Console.WriteLine(holding > 1
         ? "Double booking! Both requests checked before either one saved."
         : "Only one guest has R7.");
+}
+
+// P12c: the saga over lists. A step has nothing to commit, so it simply runs.
+BookingSaga InMemorySaga(BookingService service, InMemoryCardCompany card)
+{
+    var keys = new InMemoryIdempotencyStore();
+    var runs = new InMemorySagaLog();
+    return new BookingSaga(step => step(new HotelWork(service, keys, runs)), card);
 }
 
 DateRange Nov(int checkIn, int checkOut) =>

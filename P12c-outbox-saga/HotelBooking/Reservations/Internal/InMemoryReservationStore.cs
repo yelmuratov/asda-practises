@@ -31,7 +31,7 @@ public class InMemoryReservationStore : IReservationStore
         lock (_gate)
         {
             if (_rows.Any(row => row.Blocks(reservation.Room, reservation.Stay)))
-                throw new OverlapRejectedException($"{reservation.Room.Number} already has a confirmed reservation for these nights.");
+                throw new OverlapRejectedException($"{reservation.Room.Number} is already held for these nights.");
             _rows.Add(reservation);
         }
     }
@@ -41,7 +41,7 @@ public class InMemoryReservationStore : IReservationStore
         lock (_gate) return _rows.FirstOrDefault(row => row.Id == id);
     }
 
-    public int CountConfirmed(Room room, DateRange stay)
+    public int CountHolding(Room room, DateRange stay)
     {
         lock (_gate) return _rows.Count(row => row.Blocks(room, stay));
     }

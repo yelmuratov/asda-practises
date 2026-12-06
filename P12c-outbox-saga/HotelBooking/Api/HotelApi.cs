@@ -8,9 +8,10 @@ using HotelBooking.Rooms;
 
 namespace HotelBooking.Api;
 
-// Runs one request's work with a BookingService and the idempotency keys, then saves whatever changed
-// (the unit of work). P11: in one transaction, committed only when the answer is not an error.
-public delegate IResult UnitOfWork(Func<BookingService, IIdempotencyStore, IResult> work);
+// Runs one request's work with a BookingService, then saves whatever changed (the unit of work). P11: in one
+// transaction, committed only when the answer is not an error. P12c: a cancel uses it; a booking is a saga of
+// several transactions (BookingSaga), and the idempotency keys went with it.
+public delegate IResult UnitOfWork(Func<BookingService, IResult> work);
 
 // The HTTP API: three endpoints that turn HTTP requests into BookingService calls and back, and
 // GET /stats with what the searches cost (P08) and, in the running app, P10's queue counters (0 since P12c).
@@ -40,16 +41,31 @@ public static class HotelApi
     private static DateOnly? ParseDate(string? text) =>
         DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day) ? day : null;
 
-    // Turns a booking answer into an HTTP status code and a JSON body (L04).
-    private static IResult ToHttp(BookingResult result) => result.Outcome switch
+    // Turns the saga's answer into an HTTP status code and a JSON body (L04).
+    private static IResult ToHttp(SagaAnswer answer, HttpResponse response)
     {
-        "Accepted" => Results.Json(new { id = result.ReservationId, status = "Confirmed", notificationFailed = result.NotificationFailed }, statusCode: 201),
-        "Unavailable" => Problem(409, "Unavailable", "The room is booked for at least one night of this stay."),
-        // P12b: the deposit. Nothing is booked and nothing is taken in either case.
-        "DepositDeclined" => Problem(402, "DepositDeclined", "The deposit for this stay could not be taken."),
-        "PaymentsUnavailable" => Problem(503, "NotBooked", "The payments database did not answer, so nothing was booked."),
-        _ => Problem(400, "InvalidDates", "checkOut must be after checkIn."),
-    };
+        switch (answer.Outcome)
+        {
+            case Outcome.Booked:
+                // P12c: the confirmation is a note in the same commit as the booking, so it cannot fail apart.
+                return Results.Json(new { id = answer.ReservationId, status = "Confirmed", notificationFailed = false }, statusCode: 201);
+            case Outcome.DepositDeclined:
+                return Problem(402, "DepositDeclined", "The card company declined the deposit for this stay. Nothing was taken.");
+            case Outcome.RoomWithdrawn:
+                return Problem(409, "RoomWithdrawn", "The room went out of service before the booking could be confirmed. Any deposit taken is being refunded.");
+            case Outcome.DepositUnconfirmed:
+                return Problem(503, "DepositUnconfirmed", "The card company did not answer, so nothing was booked. Any deposit it took will be refunded.");
+        }
+        if (answer.InProgress)
+        {
+            response.Headers.RetryAfter = "1";
+            return Problem(409, "BookingInProgress", "This booking is still being made. Send the same request again in a moment.");
+        }
+        if (answer.KeyReused) return Problem(422, "IdempotencyKeyReused", "This Idempotency-Key was already used for a different booking.");
+        return answer.Refused == "Unavailable"
+            ? Problem(409, "Unavailable", "The room is booked, or out of service, for at least one night of this stay.")
+            : Problem(400, "InvalidDates", "checkOut must be after checkIn.");
+    }
 
     // Says which database answered, then gives the answer.
     private static IResult Answered(HttpResponse response, ReadAnswer read)
@@ -58,8 +74,8 @@ public static class HotelApi
         return read.Result;
     }
 
-    public static void Map(WebApplication app, IReadOnlyList<Room> rooms, UnitOfWork unitOfWork, ReadWork reads, ReadYourWrites ownWrites,
-        Stats stats, AvailabilityCache cache, bool notificationCounters = false)
+    public static void Map(WebApplication app, IReadOnlyList<Room> rooms, BookingSaga saga, UnitOfWork unitOfWork, ReadWork reads,
+        ReadYourWrites ownWrites, Stats stats, AvailabilityCache cache, bool notificationCounters = false)
     {
         // The contract itself, so a client can read it from the running app.
         app.MapGet("/openapi.yaml", () => Results.Text(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "openapi.yaml")), "application/yaml"));
@@ -139,41 +155,13 @@ public static class HotelApi
             var hash = RequestHash(Text("guestName")!, Text("guestEmail")!, Text("room")!, Text("checkIn")!, Text("checkOut")!);
 
             // Overlaps and dates in the wrong order are still decided by BookingService: the rule lives in one place.
+            // P12c: the booking is a saga (hold, charge, confirm). It claims the key in its first step, in the same
+            // transaction as the hold (P11's rules, Step 5's 422 included), and it empties the search cache itself
+            // after each committed step that held a room or let one go.
             var guest = new Guest(Text("guestName")!, Text("guestEmail")!);
-            var answer = unitOfWork((service, keys) =>
-            {
-                if (key is null) return ToHttp(service.Reserve(guest, room, new DateRange(start, end)));
-
-                // 1. Claim the key, in the same transaction as the booking.
-                var claim = keys.Claim(key, hash);
-                if (!claim.Claimed)
-                {
-                    // Step 5: the same key on a different booking is a client bug (a key kept after the form
-                    // changed, a retry loop that rebuilds the body). Say so, rather than answer the old booking
-                    // as if it were this one, or book this one under a key that already means something else.
-                    if (claim.StoredHash != hash)
-                        return Problem(422, "IdempotencyKeyReused", "This Idempotency-Key was already used for a different booking.");
-                    // Seen before: do not book again, answer what the first attempt was answered.
-                    // In PostgreSQL a claimed key is only visible once its booking is committed (a second
-                    // claim waits for the first transaction), so it always names a reservation.
-                    if (claim.StoredReservationId is not { } storedId)
-                        throw new InvalidOperationException($"The key {key} is claimed but names no booking.");
-                    return ToHttp(new BookingResult("Accepted", storedId, claim.StoredNotificationFailed));
-                }
-                // 2. A new key: book exactly as P10 did.
-                var booking = service.Reserve(guest, room, new DateRange(start, end));
-                // 3. Store the answer under the key, or give the key back if the booking was refused.
-                if (booking is { Outcome: "Accepted", ReservationId: { } id }) keys.Complete(key, id, booking.NotificationFailed);
-                else keys.Release(key);
-                return ToHttp(booking);
-            });
-            // Invalidate only after the unit of work, when the booking is saved in PostgreSQL. Raised earlier,
-            // a search in between could store the old answer under the new version. 409 and 400 changed nothing.
+            var answer = ToHttp(saga.Book(guest, room, new DateRange(start, end), key, hash), request.HttpContext.Response);
             if (answer is IStatusCodeHttpResult { StatusCode: 201 })
-            {
-                cache.Invalidate();
                 ownWrites.Remember(request.HttpContext.Response); // P12: her next reads go to the primary for a while
-            }
             return answer;
         });
 
@@ -194,7 +182,7 @@ public static class HotelApi
 
         app.MapDelete("/reservations/{id}", (HttpResponse response, string id) =>
         {
-            var answer = unitOfWork((service, _) => service.Cancel(id)
+            var answer = unitOfWork(service => service.Cancel(id)
                 ? Results.NoContent()
                 : Problem(404, "NotFound", $"There is no confirmed reservation {id}."));
             if (answer is IStatusCodeHttpResult { StatusCode: 204 })

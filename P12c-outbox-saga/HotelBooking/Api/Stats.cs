@@ -68,9 +68,9 @@ public class CountingReservationStore(IReservationStore store, Stats stats) : IR
         return store.Find(id);
     }
 
-    public int CountConfirmed(Room room, DateRange stay)
+    public int CountHolding(Room room, DateRange stay)
     {
         stats.AddDatabaseQuery();
-        return store.CountConfirmed(room, stay);
+        return store.CountHolding(room, stay);
     }
 }

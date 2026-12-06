@@ -7,8 +7,9 @@
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 
 CREATE TABLE rooms (
-    number text PRIMARY KEY,
-    type   text NOT NULL
+    number     text PRIMARY KEY,
+    type       text NOT NULL,
+    in_service boolean NOT NULL DEFAULT true   -- P12c: the front desk's flag; false for a burst pipe, a broken lock
 );
 
 CREATE TABLE reservations (
@@ -18,17 +19,20 @@ CREATE TABLE reservations (
     room        text NOT NULL,
     check_in    date NOT NULL,
     check_out   date NOT NULL,
-    status      text NOT NULL CHECK (status IN ('Confirmed', 'Cancelled')),
+    -- P12c: Pending is a booking whose saga is still running. It holds the room like Confirmed.
+    status      text NOT NULL CHECK (status IN ('Pending', 'Confirmed', 'Cancelled')),
     CHECK (check_out > check_in),       -- a stay has at least one night
 
     -- P09: the booking rule itself. A room never has two Confirmed reservations sharing a night,
     -- whatever writes the row: the app, a second copy of it, a script or someone in psql.
     -- Cancelled rows do not count, so a cancelled stay can be booked again. The name is fixed
     -- because the Reservations module recognises this one refusal by it.
+    -- P12c: Pending counts too. It is the saga's hold on the room, and PostgreSQL keeps it even with
+    -- no app running.
     CONSTRAINT reservations_no_overlap EXCLUDE USING gist (
         room WITH =,
         daterange(check_in, check_out, '[)') WITH &&
-    ) WHERE (status = 'Confirmed')
+    ) WHERE (status IN ('Pending', 'Confirmed'))
 );
 
 -- P09: reservation ids come from a sequence, not from counting the rows. Two bookings that counted
@@ -59,6 +63,7 @@ SELECT pg_create_physical_replication_slot('replica');
 -- P12b: the coordinator's notebook. One row per booking that changed both this database and the
 -- payments database, written in a transaction of its own before either database is told to finish.
 -- "commit" means: finish both. No row means nobody was ever told to commit, so undoing both is safe.
+-- P12c: nothing writes it any more (the saga replaced two-phase commit); kept as P12b's history.
 CREATE TABLE decisions (
     reservation_id text PRIMARY KEY,
     decision       text NOT NULL CHECK (decision IN ('commit', 'abort')),
@@ -85,3 +90,19 @@ CREATE TABLE emails (
     reservation_id text NOT NULL,
     sent_at        timestamptz NOT NULL DEFAULT now()
 );
+
+-- P12c: one row per booking saga: where it is, and what it decided. Every step after the first moves the
+-- state with a compare-and-set (UPDATE ... WHERE state = the state it read), as its first write. The
+-- request ids are made once, when the run starts, and sent unchanged on every retry.
+CREATE TABLE saga_runs (
+    reservation_id text PRIMARY KEY,
+    state          text NOT NULL CHECK (state IN ('room_reserved', 'charged', 'done', 'compensating', 'compensated', 'stuck')),
+    guest_email    text NOT NULL,
+    amount         numeric(10,2) NOT NULL,     -- the deposit: 30% of the stay's price (card 6)
+    charge_request text NOT NULL,              -- c-R101
+    refund_request text,                       -- r-R101, once a refund is owed
+    outcome        text CHECK (outcome IN ('Booked', 'DepositDeclined', 'RoomWithdrawn', 'DepositUnconfirmed')),
+    note           text,                       -- why a run is stuck, for the person who reads the in-tray
+    updated_at     timestamptz NOT NULL DEFAULT now()
+);
+

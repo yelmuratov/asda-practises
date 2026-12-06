@@ -65,7 +65,7 @@ public class PostgresReservationStore(ReservationsDb db, IReadOnlyList<Room> roo
     public int Count => db.Reservations.Count();
 
     // One question per room: a search asks it for every room.
-    public bool HasOverlap(Room room, DateRange stay) => Confirmed(room, stay).Any();
+    public bool HasOverlap(Room room, DateRange stay) => Holding(room, stay).Any();
 
     // P09: SELECT nextval('reservation_ids'). The sequence does not wait for, and does not roll back with,
     // the transaction that asked, so two bookings at the same moment get two different numbers.
@@ -94,7 +94,7 @@ public class PostgresReservationStore(ReservationsDb db, IReadOnlyList<Room> roo
             {
                 // Forget the refused row, or the SaveChanges at the end of the request would send it again.
                 entry.State = EntityState.Detached;
-                throw new OverlapRejectedException($"{reservation.Room.Number} already has a confirmed reservation for these nights.");
+                throw new OverlapRejectedException($"{reservation.Room.Number} is already held for these nights.");
             }
             catch (Exception error) when (attempt == 1 && HasSqlState(error, Deadlock))
             {
@@ -125,24 +125,24 @@ public class PostgresReservationStore(ReservationsDb db, IReadOnlyList<Room> roo
         var row = db.Reservations.Find(id);
         if (row is null) return null;
         var reservation = new Reservation(row.Id, new Guest(row.GuestName, row.GuestEmail),
-            rooms.First(room => room.Number == row.Room), new DateRange(row.CheckIn, row.CheckOut));
-        if (row.Status == "Cancelled") reservation.Cancel();
+            rooms.First(room => room.Number == row.Room), new DateRange(row.CheckIn, row.CheckOut), Enum.Parse<ReservationStatus>(row.Status));
         loaded.Add((row, reservation));
         return reservation;
     }
 
-    public int CountConfirmed(Room room, DateRange stay) => Confirmed(room, stay).Count();
+    public int CountHolding(Room room, DateRange stay) => Holding(room, stay).Count();
 
-    // The end of the request: copy each loaded reservation's status to its row; EF Core runs an UPDATE
-    // only for the rows that changed (a cancel), and nothing at all after a search.
+    // The end of the request (or of a saga step): copy each loaded reservation's status to its row; EF Core
+    // runs an UPDATE only for the rows that changed (a cancel, a confirm, a hold let go), and nothing after a search.
     public void SaveChanges()
     {
         foreach (var (row, reservation) in loaded) row.Status = reservation.Status.ToString();
         db.SaveChanges();
     }
 
-    // Confirmed reservations of this room that share at least one night with the stay (half-open dates).
-    private IQueryable<ReservationRow> Confirmed(Room room, DateRange stay) =>
-        db.Reservations.Where(row => row.Room == room.Number && row.Status == "Confirmed"
+    // Reservations that hold this room (P12c: Pending or Confirmed) and share at least one night with the
+    // stay (half-open dates). The same rule as reservations_no_overlap.
+    private IQueryable<ReservationRow> Holding(Room room, DateRange stay) =>
+        db.Reservations.Where(row => row.Room == room.Number && (row.Status == "Pending" || row.Status == "Confirmed")
             && row.CheckIn < stay.CheckOut && stay.CheckIn < row.CheckOut);
 }

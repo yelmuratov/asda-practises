@@ -20,7 +20,7 @@ The hotel's words, used the same way in conversation, in these documents and in 
 | Book | Ask for a room for some nights; the answer is Accepted, Unavailable or InvalidDates | `BookingService.Reserve(guest, room, stay)` |
 | Cancel | Withdraw a reservation by its id, e.g. Maya cancels R101 | `BookingService.Cancel(id)` |
 | Free rooms | The rooms with no Confirmed reservation sharing a night with the stay | `BookingService.FindFreeRooms(stay)` |
-| Deposit | 30% of the stay's price, taken when the guest books (since P12b) | `IPaymentService.TakeDeposit(reservationId, guestEmail, stayPrice)` (since P06; called since P12b, which added the guest) |
+| Deposit | 30% of the stay's price, taken when the guest books (since P12b) | `IPaymentService.TakeDeposit(reservationId, guestEmail, stayPrice)` (P06 to P12b); since P12c `Deposit.For(stayPrice)` and `ICardCompany.Charge(requestId, ...)`, called by the booking saga |
 | Paid | The deposit was taken | `PaymentStatus.Paid` |
 | Declined | The deposit could not be taken (e.g. the card was refused); no money moved | `PaymentStatus.Declined` |
 | Unavailable | Nobody knows whether money moved: the payments database did not answer (since P12b) | `PaymentStatus.Unavailable` |
@@ -107,7 +107,7 @@ Tells other contexts: nothing.
 | Word | Rooms | Reservations | Payments | Notifications |
 |---|---|---|---|---|
 | Room | R8 itself: Deluxe, its nightly price, on sale or out of service | Only the room number, R8, on a reservation | Not used | Text in the message: "Room R8" |
-| Status | In service / out of service | Confirmed / Cancelled | Paid / Declined | Sent / Failed |
+| Status | In service / out of service | Pending / Confirmed / Cancelled (Pending since P12c) | Paid / Declined | Sent / Failed |
 | Cancel | Take a room off sale | Withdraw a reservation; its nights become free | Refund a deposit | Not used |
 
 If Notifications could set a reservation's status to Failed, one failed SMS would turn Maya's Confirmed R101 into Failed: R7 would look free for 12–14 November and could be sold to someone else, so Maya loses her room because of a message, which is exactly what rule R6 forbids. That is why each context keeps its own status.
@@ -159,6 +159,8 @@ The answer and its fields:
 - result: Paid, Declined or (since P12b) Unavailable
 
 Reservations waits for the answer and decides what it means for the booking: Declined is DepositDeclined (402), Unavailable is NotBooked (503).
+
+Since P12c the question goes to a card company, another company's system, and it is asked by the booking saga (`Api/BookingSaga.cs`), not by `BookingService`. It is two calls, each with a request id the hotel made once: `Charge(c-R101, reservationId, guestEmail, amount)` answers Charged, Declined or Unavailable, and `Refund(r-R101, c-R101, ...)` answers Refunded, Refused or Unavailable. The amount is the deposit itself (`Deposit.For`, 30%), worked out once when the run starts. Declined is DepositDeclined (402). Unavailable is DepositUnconfirmed (503), with a refund owed in case the money moved.
 
 Never crosses: card details never reach Reservations, and Payments never changes a reservation's status itself.
 

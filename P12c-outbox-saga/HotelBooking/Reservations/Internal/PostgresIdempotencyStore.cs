@@ -34,15 +34,14 @@ public class PostgresIdempotencyStore(ReservationsDb db) : IIdempotencyStore
             // savepoint it set, so the transaction is still usable; forget the refused row and read the stored one.
             entry.State = EntityState.Detached;
             var stored = db.IdempotencyKeys.AsNoTracking().Single(row => row.Key == key);
-            return new KeyClaim(false, stored.RequestHash, stored.ReservationId, stored.NotificationFailed);
+            return new KeyClaim(false, stored.RequestHash, stored.ReservationId);
         }
     }
 
-    public void Complete(string key, string reservationId, bool notificationFailed)
+    public void Complete(string key, string reservationId)
     {
         var row = db.IdempotencyKeys.Single(stored => stored.Key == key);
         row.ReservationId = reservationId;
-        row.NotificationFailed = notificationFailed;
         db.SaveChanges();
     }
 
@@ -52,6 +51,9 @@ public class PostgresIdempotencyStore(ReservationsDb db) : IIdempotencyStore
         db.IdempotencyKeys.Remove(row);
         db.SaveChanges();
     }
+
+    public void ReleaseFor(string reservationId) =>
+        db.Database.ExecuteSql($"DELETE FROM idempotency_keys WHERE reservation_id = {reservationId}");
 
     // Deletes the keys first seen longer ago than maxAge and says how many (ADR-005: 24 hours). A key deleted
     // too early turns a late retry back into a new booking, which P09's rule then refuses with 409.

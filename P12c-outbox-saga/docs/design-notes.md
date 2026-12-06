@@ -831,3 +831,25 @@ Checks: 36 green (38 − 4 queue tests − 1 retry test + 3 outbox tests). Publi
 
 Live (`outbox-trace.md`): an ordinary booking emailed within 1.5 s. With the broker stopped Nora still got 201 in 0.08 s, and her note 9002 waited unsent until the broker was started, then went out. A relay killed before marking left note 9003 twice in the broker, and the guest got one email, with 0 pending. The crash also cost Omar his answer, though R383 was committed: the relay picks up a note within 200 ms, so a crash there lands right after the commit.
 
+## The saga (Step 3)
+
+Decisions:
+- The payments database is the card company now, and its two calls are `ICardCompany.Charge` and `Refund`, each with a request id the hotel makes once. I wrote my own `PostgresCardCompany` around the sheet's one idea: the decision for a request id is a row in `charges`, written in the same transaction as the money, so a repeat is answered from the row. A refund of a charge it never received writes a void under the charge's id, so a late charge is declined. A closed card refuses a refund, and the refund rolls back.
+- The deposit stays 30% of the stay's price (card 6, P12b's decision), not the sheet's 120 EUR a night. So it is 72 for two nights, and `Deposit` moved from `Payments.Internal` to Payments' public contract: the saga works the amount out once, when the run starts, and keeps it in `saga_runs`.
+- The saga is orchestrated in `Api/BookingSaga.cs`, next to the API, like the two-phase commit coordinator it replaces (deleted, with its two tests). `BookingService` lost `Reserve` and the payment service. It has `Hold`, `CanConfirm`, `Confirm` and `Release` and knows nothing of money.
+- Every step after the first starts with the compare-and-set on `saga_runs` (`UPDATE ... WHERE state = <the state it read>`). If another driver moved the run, the step rolls back and this driver stops.
+- "Not booked" lets the hold go and frees the Idempotency-Key in the same transaction as the decision. Only the money waits.
+- Pending holds the room: `reservations_no_overlap` and the status check were dropped and added again by hand on the live database, with `status IN ('Pending', 'Confirmed')`. `HasOverlap` and the in-memory store count it too, and `CountConfirmed` became `CountHolding`. A Pending reservation cannot be cancelled by the guest (404): it belongs to its saga.
+- The front desk is `IFrontDesk` in Rooms, reading `rooms.in_service` (a new column, default true) on the caller's DbContext. A room out of service is also left out of the search.
+- `UnitOfWork` now serves only the cancel (and takes no keys). A booking is the saga's steps, each in `Hotel(...)`, one hotel transaction. The search cache is emptied by the saga after each committed step that held or let go of a room. If the cache cannot be reached it says so and goes on: the step has already committed.
+- The card company keeps P12b's settings: 2 s to connect, no pool, and the 30 s statement timeout.
+- `decisions` (hotel) and `payments` (payments database) stay as P12b's history; nothing writes them now. `notification_failed` in `idempotency_keys` is no longer written.
+- The demo and the race run the saga over lists. The demo's nine lines are unchanged; the race says "Reservations holding R7" instead of "Confirmed reservations for R7".
+
+Checks: 39 green (36 − 2 two-phase commit tests + 5 saga tests). Mutations:
+- A new request id on every charge failed the crash test and the four tests that read `c-R101` by name.
+- Not freeing the key failed exactly the declined test.
+- Treating a refused refund as no answer failed exactly the stuck test.
+
+Live (`saga-trace.md`): Maya's R384 is done with one charge of 72. Ali's three nights (108 > 100) left R385 Cancelled and compensated, with a declined record, and his 100.00 untouched.
+

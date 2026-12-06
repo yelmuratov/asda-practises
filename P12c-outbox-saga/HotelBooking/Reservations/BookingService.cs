@@ -1,56 +1,63 @@
 using HotelBooking.Notifications;
-using HotelBooking.Payments;
 using HotelBooking.Rooms;
 
 namespace HotelBooking.Reservations;
 
-// Owns the booking rule (Reservations module). Runs each request in the order of the sequence diagram:
-// check dates, check overlap, take the deposit (P12b), save, write the confirmation (P12c: a note in the
-// outbox, in the same transaction), answer. Uses only the public
-// contracts of Rooms, Payments and Notifications; Program decides which store, payment service and
-// sender are plugged in.
-public class BookingService(IReadOnlyList<Room> rooms, IReservationStore store, IPaymentService payments,
+// Owns the booking rule (Reservations module). P12c: a booking is a saga of three steps, each committed on
+// its own (the saga in Api/BookingSaga.cs drives them): hold the room as Pending; take the deposit at the card
+// company; confirm, with the confirmation note in the same transaction. This class does the hotel's part of
+// the first and the last, and lets a hold go when the saga decides "not booked". It knows nothing of money.
+// Uses only the public contracts of Rooms and Notifications; Program decides what is plugged in.
+public class BookingService(IReadOnlyList<Room> rooms, IReservationStore store, IFrontDesk frontDesk,
     INotificationSender notifications, int slowStepMs = 0)
 {
+    // A room is free when it is in service and nothing holds it for a night of the stay.
     public IReadOnlyList<Room> FindFreeRooms(DateRange stay) =>
-        rooms.Where(room => !store.HasOverlap(room, stay)).ToList();
+        rooms.Where(room => frontDesk.InService(room) && !store.HasOverlap(room, stay)).ToList();
 
-    public BookingResult Reserve(Guest guest, Room room, DateRange stay)
+    // Saga step 1: save the reservation as Pending, which holds the room. Nothing is paid yet.
+    public BookingResult Hold(Guest guest, Room room, DateRange stay)
     {
         if (!stay.IsValid()) return new("InvalidDates");
-        if (store.HasOverlap(room, stay)) return new("Unavailable");
+        if (!frontDesk.InService(room) || store.HasOverlap(room, stay)) return new("Unavailable");
 
         Thread.Sleep(slowStepMs); // 0 normally; the race (and HOTEL_SLOW_STEP) widens the gap between check and save
 
-        var reservation = new Reservation(store.NextReservationId(), guest, room, stay);
-
-        // P12b: the deposit comes before the save, so a guest who cannot pay leaves nothing behind. The
-        // price comes from Rooms (card 5) and the 30% is Payments' rule (card 6). In PostgreSQL the deposit
-        // and the booking are in two databases, and the unit of work in Program.cs commits both or neither.
-        var paid = payments.TakeDeposit(reservation.Id, guest.Email, room.NightlyPrice * stay.Nights());
-        if (paid == PaymentStatus.Declined) return new("DepositDeclined");
-        if (paid == PaymentStatus.Unavailable) return new("PaymentsUnavailable");
-
+        var reservation = new Reservation(store.NextReservationId(), guest, room, stay); // Pending
         try
         {
             store.Save(reservation);
         }
         catch (OverlapRejectedException)
         {
-            // P09: another booking for this room was saved after our check and before our save. The check
-            // was true when it ran; the guest gets the same answer as if it had seen that booking.
+            // P09: another booking held this room after our check and before our save. The check was true
+            // when it ran; the guest gets the same answer as if it had seen that booking.
             return new("Unavailable");
         }
-        // Notifications gets its own message with the five fields it needs, not the Reservation.
-        // P12c: no try/catch any more. The confirmation is a row in the booking's own transaction (the
-        // outbox), so it cannot fail apart from the booking: a note that cannot be written fails the
-        // booking, and the transaction takes both back. Sending the email is the email service's job, later.
-        notifications.SendConfirmation(new Confirmation(reservation.Id, guest.Email, room.Number, stay.CheckIn, stay.CheckOut));
-        return new("Accepted", reservation.Id);
+        return new("Held", reservation.Id);
     }
+
+    // Saga step 3, asked first: is the held room still in service? The front desk has the last word.
+    public bool CanConfirm(string reservationId) =>
+        store.Find(reservationId) is { Status: ReservationStatus.Pending } reservation && frontDesk.InService(reservation.Room);
+
+    // Saga step 3: Confirmed, and the confirmation note written in the same transaction (the outbox, P12c
+    // Step 2). A note that cannot be written fails the step, and the transaction takes both back.
+    public void Confirm(string reservationId)
+    {
+        var reservation = store.Find(reservationId);
+        if (reservation is null || !reservation.Confirm())
+            throw new InvalidOperationException($"There is no held reservation {reservationId} to confirm.");
+        // Notifications gets its own message with the five fields it needs, not the Reservation.
+        notifications.SendConfirmation(new Confirmation(reservation.Id, reservation.Guest.Email, reservation.Room.Number,
+            reservation.Stay.CheckIn, reservation.Stay.CheckOut));
+    }
+
+    // The saga decided "not booked": the hold is let go. A hold already let go is fine.
+    public void Release(string reservationId) => store.Find(reservationId)?.Release();
 
     public bool Cancel(string reservationId) => store.Find(reservationId)?.Cancel() ?? false;
 
-    // P12: one reservation, Confirmed or Cancelled, for the guest's booking page; null if there is none.
+    // P12: one reservation for the guest's booking page; null if there is none.
     public Reservation? FindReservation(string reservationId) => store.Find(reservationId);
 }
