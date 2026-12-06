@@ -727,3 +727,16 @@ One after the other (R901): the hotel database committed, then the payments sess
 
 Promises first (R902): `PREPARE TRANSACTION` on both, then both sessions quit. Reopened, both promises were still listed in `pg_prepared_xacts`, R902 was invisible and Omar still showed 500.00. I wrote the decision, then `COMMIT PREPARED` on both: R902 Confirmed, 36 taken, Omar at 464.00, nothing left prepared. The replica never listed the promise; it showed R902 once it was committed.
 
+## The deposit (Step 3, first half)
+
+Tests first: `A_booking_takes_the_deposit` (Maya's two nights: 72 taken, 428 left) and `A_declined_deposit_books_nothing` (Ali's three nights: deposit 108, he has 100; 402 `DepositDeclined`, no booking, still 100). The test app gets a `payments` argument; without it a `FakePaymentService` pays every deposit, so the tests from before P12b book as often as they like. The tests did not compile (the contract had no guest), as they should.
+
+Then the code:
+- Rooms: `Room.NightlyPrice` (120 for every room for now).
+- Reservations: `DateRange.Nights()`, and `BookingService` takes an `IPaymentService`. After the id and before the save it asks for the deposit with the stay's price. Declined gives `DepositDeclined`; Unavailable gives `PaymentsUnavailable`.
+- Payments: `TakeDeposit(reservationId, guestEmail, stayPrice)`, with `PaymentStatus.Unavailable`. `Deposit.For` is the 30% rule, moved out of `SimulatedPaymentService`, which is removed. There are two services: `InMemoryPaymentService` (demo, race, tests) and `PostgresPaymentService`. The PostgreSQL one runs a conditional `UPDATE` of the account, then the payment row, in the request's own transaction on the payments database. It begins that transaction with the first deposit, so a cancel never connects there.
+- API: 402 `DepositDeclined`, and 503 `NotBooked` when the payments database does not answer.
+- `Program.cs`: the payments database on 15434, with `Timeout=2` and `Pooling=false`. For now the unit of work commits the hotel database and then the payments database, the Part A order, with the gap Step 2 showed. Reads get a payment service with no accounts; they never take a deposit.
+
+36 green. With the Declined check removed, exactly `A_declined_deposit_books_nothing` failed. `--demo` prints the same nine lines; `--race` still gives one booking.
+

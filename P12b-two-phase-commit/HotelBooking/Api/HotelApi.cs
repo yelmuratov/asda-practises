@@ -29,7 +29,7 @@ public static class HotelApi
     private const string DateDetail = "checkIn and checkOut must be dates such as 2026-11-12.";
 
     // Problem details (RFC 9457): every error has the same three keys; clients compare the title.
-    private static IResult Problem(int status, string title, string detail) =>
+    public static IResult Problem(int status, string title, string detail) =>
         Results.Json(new { title, status, detail }, contentType: "application/problem+json", statusCode: status);
 
     // P11: what a booking request asks for, as md5 of its five fields joined with |. Nothing that changes
@@ -46,6 +46,9 @@ public static class HotelApi
     {
         "Accepted" => Results.Json(new { id = result.ReservationId, status = "Confirmed", notificationFailed = result.NotificationFailed }, statusCode: 201),
         "Unavailable" => Problem(409, "Unavailable", "The room is booked for at least one night of this stay."),
+        // P12b: the deposit. Nothing is booked and nothing is taken in either case.
+        "DepositDeclined" => Problem(402, "DepositDeclined", "The deposit for this stay could not be taken."),
+        "PaymentsUnavailable" => Problem(503, "NotBooked", "The payments database did not answer, so nothing was booked."),
         _ => Problem(400, "InvalidDates", "checkOut must be after checkIn."),
     };
 

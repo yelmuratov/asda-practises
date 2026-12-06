@@ -1,5 +1,6 @@
 using HotelBooking.Notifications;
 using HotelBooking.Notifications.Internal;
+using HotelBooking.Payments;
 using HotelBooking.Reservations;
 using HotelBooking.Reservations.Internal;
 using HotelBooking.Rooms;
@@ -16,6 +17,18 @@ public class FakeNotificationSender(bool fail = false) : INotificationSender
     {
         if (fail) throw new InvalidOperationException("The mail server is down.");
         Sent.Add(confirmation.ReservationId);
+    }
+}
+
+// P12b: a stand-in payment service for tests: every deposit is paid, and remembered, unless it declines on purpose.
+public class FakePaymentService(bool decline = false) : IPaymentService
+{
+    public List<(string ReservationId, string GuestEmail, decimal StayPrice)> Requests { get; } = [];
+
+    public PaymentStatus TakeDeposit(string reservationId, string guestEmail, decimal stayPrice)
+    {
+        lock (Requests) Requests.Add((reservationId, guestEmail, stayPrice)); // the P10 burst books on several threads
+        return decline ? PaymentStatus.Declined : PaymentStatus.Paid;
     }
 }
 
@@ -39,7 +52,7 @@ public class BookingServiceTests
     {
         var store = new InMemoryReservationStore();
         var sender = new FakeNotificationSender(failingSender);
-        return (new BookingService([R7, R8], store, sender), store, sender);
+        return (new BookingService([R7, R8], store, new FakePaymentService(), sender), store, sender);
     }
 
     [Fact]
@@ -108,7 +121,7 @@ public class BookingServiceTests
     public void Sms_confirmations_need_no_change_to_BookingService()
     {
         var sms = new SmsNotificationSender();
-        var service = new BookingService([R7, R8], new InMemoryReservationStore(), sms);
+        var service = new BookingService([R7, R8], new InMemoryReservationStore(), new FakePaymentService(), sms);
         service.Reserve(Maya, R7, Nov(12, 14));
         Assert.Equal(1, sms.Sent);
     }

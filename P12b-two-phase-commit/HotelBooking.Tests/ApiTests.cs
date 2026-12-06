@@ -3,6 +3,8 @@ using System.Net.Http.Json;
 using HotelBooking.Api;
 using HotelBooking.Notifications;
 using HotelBooking.Notifications.Internal;
+using HotelBooking.Payments;
+using HotelBooking.Payments.Internal;
 using HotelBooking.Reservations;
 using HotelBooking.Reservations.Internal;
 using HotelBooking.Rooms;
@@ -15,7 +17,8 @@ namespace HotelBooking.Tests;
 // The API tests: HTTP in, HTTP out, with the reservations in a list. ASP.NET Core's test server
 // runs the web app inside the test, so they need no running server, no network and no database.
 // P07 wrote four, P08 added two for the cache and P09 one for two bookings at the same moment.
-// P11 adds the ones for a booking sent again with the same Idempotency-Key, P12 the ones for the booking page and the replica.
+// P11 adds the ones for a booking sent again with the same Idempotency-Key, P12 the ones for the booking page and the replica,
+// P12b the ones for the deposit.
 public class ApiTests
 {
     private static readonly Room[] Rooms = [new("R7", "Standard"), new("R8", "Deluxe")];
@@ -43,14 +46,17 @@ public class ApiTests
     // replay is paused. Otherwise the replica is the primary's own store, a replica that is never behind,
     // which is what every test before P12 assumes.
     // clock moves the read-your-writes window by hand.
+    // P12b: payments takes the deposits. Without it every deposit is paid, so the tests from before P12b
+    // can book as often as they like.
     private static async Task<(HttpClient Client, InMemoryReservationStore Store)> NewClientWithStore(int slowStepMs = 0,
-        INotificationSender? sender = null, bool replicaIsBehind = false, TimeProvider? clock = null)
+        INotificationSender? sender = null, bool replicaIsBehind = false, TimeProvider? clock = null, IPaymentService? payments = null)
     {
         var stats = new Stats();
         var store = new InMemoryReservationStore();
-        var service = new BookingService(Rooms, new CountingReservationStore(store, stats), sender ?? new EmailNotificationSender(), slowStepMs);
+        var service = new BookingService(Rooms, new CountingReservationStore(store, stats), payments ?? new FakePaymentService(),
+            sender ?? new EmailNotificationSender(), slowStepMs);
         var replica = replicaIsBehind
-            ? new BookingService(Rooms, new CountingReservationStore(new InMemoryReservationStore(), stats), new EmailNotificationSender())
+            ? new BookingService(Rooms, new CountingReservationStore(new InMemoryReservationStore(), stats), new FakePaymentService(), new EmailNotificationSender())
             : service;
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -309,5 +315,37 @@ public class ApiTests
         Assert.Equal("primary", AnsweredBy(first));
         Assert.Equal(OnlyR8, await first.Content.ReadAsStringAsync());
         Assert.Equal(OnlyR8, await second.Content.ReadAsStringAsync());
+    }
+
+    // P12b: a booking takes its deposit from the guest's account. Maya's two nights on R7 cost 240 (120 a
+    // night, Rooms); Payments takes 30% of that (card 6): 72.
+    [Fact]
+    public async Task A_booking_takes_the_deposit()
+    {
+        var payments = new InMemoryPaymentService(InMemoryPaymentService.StartingBalances);
+        var (client, _) = await NewClientWithStore(payments: payments);
+
+        var booked = await client.PostAsJsonAsync("/reservations", Maya); // R7, 12-14 November: two nights
+
+        Assert.Equal(HttpStatusCode.Created, booked.StatusCode);
+        Assert.Equal(new Dictionary<string, decimal> { ["R101"] = 72 }, payments.Taken);
+        Assert.Equal(428, payments.Balances["maya@example.com"]); // 500 - 72
+    }
+
+    // P12b: a guest who cannot pay the deposit books nothing and pays nothing.
+    [Fact]
+    public async Task A_declined_deposit_books_nothing()
+    {
+        var payments = new InMemoryPaymentService(InMemoryPaymentService.StartingBalances);
+        var (client, store) = await NewClientWithStore(payments: payments);
+
+        // Ali has 100 EUR. Three nights cost 360, so the deposit is 108.
+        var refused = await client.PostAsJsonAsync("/reservations",
+            new { guestName = "Ali", guestEmail = "ali@example.com", room = "R7", checkIn = "2026-11-12", checkOut = "2026-11-15" });
+
+        Assert.Equal(HttpStatusCode.PaymentRequired, refused.StatusCode);
+        Assert.Equal("DepositDeclined", await Title(refused));
+        Assert.Equal(0, store.Count); // no booking was saved
+        Assert.Equal(100, payments.Balances["ali@example.com"]); // and no money was taken
     }
 }

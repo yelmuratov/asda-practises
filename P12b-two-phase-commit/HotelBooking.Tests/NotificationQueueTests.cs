@@ -22,7 +22,7 @@ public class NotificationQueueTests
     {
         var email = new EmailNotificationSender(sendSeconds: 1);
         var queue = new QueuedNotificationSender(email, capacity: 10, workers: 1);
-        var service = new BookingService([R7, R8], new InMemoryReservationStore(), queue);
+        var service = new BookingService([R7, R8], new InMemoryReservationStore(), new FakePaymentService(), queue);
 
         var clock = Stopwatch.StartNew();
         var result = service.Reserve(new Guest("Maya", "maya@example.com"), R7, Night(1));
@@ -41,7 +41,7 @@ public class NotificationQueueTests
     public void A_burst_bigger_than_the_bound_is_refused_counted_and_reported()
     {
         var queue = new QueuedNotificationSender(new EmailNotificationSender(sendSeconds: 1), capacity: 10, workers: 1);
-        var service = new BookingService([R7, R8], new InMemoryReservationStore(), queue);
+        var service = new BookingService([R7, R8], new InMemoryReservationStore(), new FakePaymentService(), queue);
 
         var results = Enumerable.Range(0, 30)
             .Select(number => service.Reserve(new Guest($"Guest {number}", $"guest{number}@example.com"), number % 2 == 0 ? R7 : R8, Night(1 + number / 2)))
@@ -82,7 +82,7 @@ public class NotificationQueueTests
     {
         var store = new InMemoryReservationStore();
         var queue = new QueuedNotificationSender(new FakeNotificationSender(fail: true), capacity: 10, workers: 1);
-        var service = new BookingService([R7, R8], store, queue);
+        var service = new BookingService([R7, R8], store, new FakePaymentService(), queue);
 
         var result = service.Reserve(new Guest("Maya", "maya@example.com"), R7, Night(1));
         var counts = queue.Close(TimeSpan.FromSeconds(5));

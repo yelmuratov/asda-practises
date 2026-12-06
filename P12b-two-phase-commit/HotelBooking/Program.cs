@@ -1,4 +1,4 @@
-// P12 hotel booking: the P06 modular monolith behind an HTTP API on http://localhost:5080, with its
+// P12b hotel booking: the P06 modular monolith behind an HTTP API on http://localhost:5080, with its
 // reservations in PostgreSQL and the free-room search cached in Redis (first: docker compose up -d).
 // This file is the wiring: the only app file that names the Internal classes of the modules.
 //   dotnet run --project HotelBooking            -> the API on http://localhost:5080
@@ -12,9 +12,11 @@
 //   HOTEL_QUEUE_CAPACITY=10, HOTEL_WORKERS=1   the confirmation queue's limit and its workers (these are the defaults)
 // P11: POST /reservations accepts an Idempotency-Key header (ADR-005); keys older than 24 hours are deleted hourly.
 // P12: reads that may be a moment old go to the replica on 15433 (HOTEL_REPLICA_PORT).
+// P12b: a booking takes its deposit in the payments database on 15434 (HOTEL_PAYMENTS_PORT).
 using System.Globalization;
 using HotelBooking.Api;
 using HotelBooking.Notifications.Internal;
+using HotelBooking.Payments.Internal;
 using HotelBooking.Reservations;
 using HotelBooking.Reservations.Internal;
 using HotelBooking.Rooms;
@@ -45,6 +47,11 @@ void RunApi()
     var connection = $"Host=localhost;Port={Environment.GetEnvironmentVariable("HOTEL_DB_PORT") ?? "15432"};Database=hotel;Username=hotel;Password=hotel";
     // P12: the replica, same user and password, beside the primary (HOTEL_REPLICA_PORT overrides it).
     var replicaConnection = $"Host=localhost;Port={Environment.GetEnvironmentVariable("HOTEL_REPLICA_PORT") ?? "15433"};Database=hotel;Username=hotel;Password=hotel";
+    // P12b: the payments database, a second PostgreSQL that commits on its own. Timeout=2 is for
+    // connecting: a stopped payments database refuses the booking in about 2 s instead of hanging it.
+    // Pooling=false gives each request a fresh connection: Npgsql's pool hands out a connection without
+    // checking it, so after the payments database was restarted a pooled one would fail the next booking.
+    var paymentsConnection = $"Host=localhost;Port={Environment.GetEnvironmentVariable("HOTEL_PAYMENTS_PORT") ?? "15434"};Database=payments;Username=hotel;Password=hotel;Timeout=2;Pooling=false";
     builder.Services.AddDbContextFactory<RoomsDb>(options => options.UseNpgsql(connection));
     builder.Services.AddDbContextFactory<ReservationsDb>(options => options.UseNpgsql(connection));
     var app = builder.Build();
@@ -55,6 +62,7 @@ void RunApi()
     // P12: the same tables on the replica. A second factory, not a second registration: the container
     // holds one factory per DbContext type.
     var replicaDatabases = new PooledDbContextFactory<ReservationsDb>(new DbContextOptionsBuilder<ReservationsDb>().UseNpgsql(replicaConnection).Options);
+    var paymentsDatabases = new PooledDbContextFactory<PaymentsDb>(new DbContextOptionsBuilder<PaymentsDb>().UseNpgsql(paymentsConnection).Options);
     var email = new EmailNotificationSender(double.Parse(Environment.GetEnvironmentVariable("HOTEL_EMAIL_SECONDS") ?? "0", CultureInfo.InvariantCulture));
     // P10: the booking puts the confirmation on a queue and answers; a background worker sends it.
     // The queue holds at most 10 (HOTEL_QUEUE_CAPACITY); when it is full a confirmation is refused and counted.
@@ -76,16 +84,26 @@ void RunApi()
     // P11: all of it in one transaction, shared by the reservations and the idempotency keys, committed
     // only when the answer is not an error. A refused booking leaves no key behind, and a crash midway
     // leaves neither the key nor the booking. An exception rolls back too (the transaction is disposed).
+    // P12b: a second transaction, in the payments database, begun only when a deposit is taken.
     IResult UnitOfWork(Func<BookingService, IIdempotencyStore, IResult> work)
     {
         using var db = databases.CreateDbContext();
+        using var paymentsDb = paymentsDatabases.CreateDbContext();
         using var transaction = db.Database.BeginTransaction();
         var store = new PostgresReservationStore(db, rooms);
         var keys = new PostgresIdempotencyStore(db);
-        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), notifications, slowStepMs), keys);
+        var deposits = new PostgresPaymentService(paymentsDb);
+        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), deposits, notifications, slowStepMs), keys);
         store.SaveChanges();
-        if (result is IStatusCodeHttpResult { StatusCode: >= 400 }) transaction.Rollback();
-        else transaction.Commit(); // a search answers 200 with no status set, so "not an error" is the test
+        if (result is IStatusCodeHttpResult { StatusCode: >= 400 })
+        {
+            transaction.Rollback(); // and the payments transaction, if any, when its DbContext is disposed
+            return result;
+        }
+        // One database after the other, as in Step 2 Part A: a crash between these two lines leaves a
+        // booking nobody paid for. The two-phase commit replaces this next.
+        transaction.Commit();
+        if (deposits.TakenFor is not null) paymentsDb.Database.CommitTransaction();
         return result;
     }
 
@@ -108,11 +126,14 @@ void RunApi()
         return new ReadAnswer(ReadOn(databases, work), ReadFrom.Primary);
     }
 
+    // P12b: a read never takes a deposit, so it gets a payment service with no accounts, which would decline any.
+    var noDeposits = new InMemoryPaymentService(new Dictionary<string, decimal>());
+
     IResult ReadOn(IDbContextFactory<ReservationsDb> factory, Func<BookingService, IResult> work)
     {
         using var db = factory.CreateDbContext();
         var store = new PostgresReservationStore(db, rooms);
-        return work(new BookingService(rooms, new CountingReservationStore(store, stats), notifications));
+        return work(new BookingService(rooms, new CountingReservationStore(store, stats), noDeposits, notifications));
     }
 
     // Npgsql's errors, wherever EF Core has wrapped them: a refused connection, "the database system is starting up".
@@ -163,7 +184,8 @@ void RunDemo()
     // The one place that chooses the real store and sender (the composition root).
     var store = new InMemoryReservationStore();
     var email = new EmailNotificationSender();
-    var service = new BookingService(catalog.All(), store, email);
+    // P12b: the deposits come from the four accounts in a dictionary.
+    var service = new BookingService(catalog.All(), store, new InMemoryPaymentService(InMemoryPaymentService.StartingBalances), email);
 
     Console.WriteLine($"Free rooms 12-14 Nov: {Names(service.FindFreeRooms(Nov(12, 14)))}");
     Console.WriteLine($"Maya books R7 12-14 Nov: {service.Reserve(maya, r7, Nov(12, 14))}");
@@ -180,7 +202,8 @@ void RunRace()
 {
     var store = new InMemoryReservationStore();
     // Every request now waits half a second between the check and the save.
-    var service = new BookingService(catalog.All(), store, new EmailNotificationSender(), slowStepMs: 500);
+    var service = new BookingService(catalog.All(), store, new InMemoryPaymentService(InMemoryPaymentService.StartingBalances),
+        new EmailNotificationSender(), slowStepMs: 500);
     var stay = Nov(12, 14);
     BookingResult? mayaResult = null, omarResult = null;
 
