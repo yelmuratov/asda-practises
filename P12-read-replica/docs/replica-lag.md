@@ -99,3 +99,32 @@ anybody else, no cookie:           200 OK  Hotel-Read-From: replica  {"id":"R363
 The cancel shows the other face of a replica that is behind. It does not only miss new rows; it shows old values as if they were current. Without the cookie the replica said Confirmed for a reservation that was already cancelled. Maya, who made the change, always saw it; nobody else is promised more than "a moment behind".
 
 Six seconds after her booking the cookie had expired, and the replica (still paused) answered 404 even to her. The promise rests on a bet: that the replica is never more than 5 seconds behind. I measured at most about 150 ms, but a replica that is paused, restarting or buried under a huge burst breaks that bet. ADR-006 says what then.
+
+## The search cache keeps the replica's old answer
+
+The cookie protects the guest who wrote, on her booking page. The search has a second problem, because its answer is shared. A booking drops every cached search (P08). The next search, by anybody, misses the cache, reads the replica, and puts that answer in Redis for everybody, for 30 seconds. If the replica has not applied the booking yet, the old answer is what gets kept. With the replica paused:
+
+```text
+Maya books R7 20-22 Dec 2027: 201
+Omar searches 20-22 Dec:       200  Hotel-Read-From: replica  {"rooms":[{"number":"R7"},{"number":"R8"}]}
+-- replay resumed; the replica has the booking: 1 row
+Omar searches again:           200  (Redis)                   {"rooms":[{"number":"R7"},{"number":"R8"}]}
+Maya searches, with her cookie: 200 (Redis)                   {"rooms":[{"number":"R7"},{"number":"R8"}]}
+Omar books R7 20-22 Dec:       {"title":"Unavailable","status":409,...}
+30 s after the first search:   200  (Redis)                   {"rooms":[{"number":"R7"},{"number":"R8"}]}
+```
+
+The replica caught up in a moment, but Redis did not. It went on saying R7 was free for its full 30 s, even to Maya, who had just booked R7: her search asks Redis first, and the cookie does not help there. Omar believed it and was refused with 409. The room was never sold twice, because the primary's constraint holds, but the cache turned a lag of milliseconds into 30 seconds of wrong answers.
+
+The fix is the cookie's idea, applied to the shared cache. When a booking or a cancel drops the cached searches, it also sets a marker in Redis, `availability:written`, that expires after the same 5 s. While the marker is there, a search that misses the cache reads the primary, so the copy Redis keeps is never older than the booking. The marker is set before the version is raised, so no search can miss under the new version without seeing it. The same experiment on 24–26 December:
+
+```text
+Maya books R7 24-26 Dec 2027: 201
+Omar searches 24-26 Dec:        200  Hotel-Read-From: primary  {"rooms":[{"number":"R8"}]}
+Omar searches again (Redis):    200                            {"rooms":[{"number":"R8"}]}
+Maya searches, with her cookie: 200                            {"rooms":[{"number":"R8"}]}
+-- 6 s later, replica still paused; a search for other dates (a miss):
+Omar searches 27-29 Dec:        200  Hotel-Read-From: replica  {"rooms":[{"number":"R7"},{"number":"R8"}]}
+```
+
+The cache now held the right answer, for Omar and for Maya. Five seconds after the booking, misses went to the replica again. The cost is one more Redis `GET` per cache miss, plus the misses in the 5 s after each booking (about 20 a day) going to the primary. The bet is the same as the cookie's: a replica more than 5 s behind would let an old answer into the cache again.

@@ -85,8 +85,11 @@ public static class HotelApi
             }
             stats.AddCacheMiss();
             // P12: a search may be a moment old, so a miss reads the replica (a read: no transaction),
-            // unless this client has just booked or cancelled.
-            return Answered(response, reads(ownWrites.Choose(request), service =>
+            // unless this client has just booked or cancelled, or anybody has in the last few seconds:
+            // this answer is about to be copied into Redis for everyone, so it must not be older than the
+            // last booking.
+            var from = cache.WrittenRecently() ? ReadFrom.Primary : ownWrites.Choose(request);
+            return Answered(response, reads(from, service =>
             {
                 var free = service.FindFreeRooms(stay);
                 cache.Set(key, string.Join(",", free.Select(room => room.Number).Order(StringComparer.Ordinal)));

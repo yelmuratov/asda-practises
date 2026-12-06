@@ -647,3 +647,9 @@ Two new tests: `Someone_who_has_not_written_reads_the_replica` and `Her_reads_go
 
 Live, with the replica's replay paused: Maya's refresh came from the primary (200), anybody else's from the replica (404), and her own 6 s later from the replica (404). After a cancel, the replica still said Confirmed to everyone else while she saw Cancelled (`replica-lag.md`). `openapi.yaml` is 1.4.0: `GET /reservations/{id}`, `ReservationDetails`, `Hotel-Read-From` on reads and `Set-Cookie` on the 201 and the 204.
 
+## The search cache (my extra step, after Step 4)
+
+The sheet's ADR names a consequence: a search that misses the cache straight after a booking can read the replica before it has the booking, and Redis keeps that answer for 30 s. I measured it before deciding whether to accept it. With the replica paused, Omar's search after Maya's booking of R7 read the replica, and Redis said R7 was free for its full 30 s. It said so even to Maya, whose search asks Redis first. Omar acted on it and got 409. So a lag of milliseconds became 30 seconds of wrong answers.
+
+`AvailabilityCache.Invalidate` now also sets `availability:written` in Redis for the same 5 s window (before raising the version). While it is there, a search that misses the cache reads the primary. That is read-your-writes for the one reader everybody shares. Test `A_search_right_after_a_booking_does_not_cache_the_replicas_old_answer`: the first search after a booking (no cookie, replica behind) comes from the primary and shows only R8, and so does the cached copy. 34 green; without the marker exactly this test failed. Live, with the replica paused, the search after the booking came from the primary and Redis kept "R8 only", and 6 s later a miss read the replica again (`replica-lag.md`).
+

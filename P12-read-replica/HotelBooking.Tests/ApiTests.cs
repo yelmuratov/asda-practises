@@ -293,4 +293,21 @@ public class ApiTests
         clock.Now += TimeSpan.FromSeconds(0.2); // 5.1 s after the booking: the window has ended
         Assert.Equal("replica", AnsweredBy(await client.SendAsync(Read("/reservations/R101", after: booked))));
     }
+
+    // P12: a booking drops every cached search; the next search fills the cache again for everybody. While
+    // the replica is behind, that copy must come from the primary, or Redis would keep the old answer
+    // (R7 free) for 30 seconds. Omar has no cookie: the marker in the cache is what sends him to the primary.
+    [Fact]
+    public async Task A_search_right_after_a_booking_does_not_cache_the_replicas_old_answer()
+    {
+        var (client, _) = await NewClientWithStore(replicaIsBehind: true);
+        await client.PostAsJsonAsync("/reservations", Maya);
+
+        var first = await client.GetAsync(Search);
+        var second = await client.GetAsync(Search); // from the cache now
+
+        Assert.Equal("primary", AnsweredBy(first));
+        Assert.Equal(OnlyR8, await first.Content.ReadAsStringAsync());
+        Assert.Equal(OnlyR8, await second.Content.ReadAsStringAsync());
+    }
 }

@@ -64,7 +64,11 @@ void RunApi()
     var stats = new Stats();
     // Connect stops the app here if Redis is not running.
     var redis = ConnectionMultiplexer.Connect($"localhost:{Environment.GetEnvironmentVariable("HOTEL_REDIS_PORT") ?? "16379"}");
-    var cache = new AvailabilityCache(new RedisKeyValueStore(redis.GetDatabase()));
+    // P12: how long after a write reads stay on the primary: a guest's own reads (the cookie), and every
+    // new copy in the search cache. It must be far longer than the lag measured in Step 2 (about 150 ms
+    // at most); HOTEL_READ_YOUR_WRITES_SECONDS changes it.
+    var writeWindow = TimeSpan.FromSeconds(double.Parse(Environment.GetEnvironmentVariable("HOTEL_READ_YOUR_WRITES_SECONDS") ?? "5", CultureInfo.InvariantCulture));
+    var cache = new AvailabilityCache(new RedisKeyValueStore(redis.GetDatabase()), writeWindow);
     // P09: the gap between check and save is always there; HOTEL_SLOW_STEP only makes it wide enough to aim at.
     var slowStepMs = int.Parse(Environment.GetEnvironmentVariable("HOTEL_SLOW_STEP") ?? "0") * 1000;
 
@@ -119,10 +123,7 @@ void RunApi()
         return false;
     }
 
-    // P12: how long a guest's own reads stay on the primary after she writes. It must be far longer than
-    // the lag measured in Step 2 (about 150 ms at most); HOTEL_READ_YOUR_WRITES_SECONDS changes it.
-    var ownWrites = new ReadYourWrites(TimeProvider.System,
-        TimeSpan.FromSeconds(double.Parse(Environment.GetEnvironmentVariable("HOTEL_READ_YOUR_WRITES_SECONDS") ?? "5", CultureInfo.InvariantCulture)));
+    var ownWrites = new ReadYourWrites(TimeProvider.System, writeWindow);
 
     HotelApi.Map(app, rooms, UnitOfWork, Reads, ownWrites, stats, cache, notifications);
 
