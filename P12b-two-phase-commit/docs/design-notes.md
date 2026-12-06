@@ -719,3 +719,11 @@ The sheet recreates all three databases with `docker compose down -v`, so that `
 
 Checks: `SHOW max_prepared_transactions` gives 10 on all three. The accounts show Ali 100.00 and Maya, Nora, Omar 500.00, plus 30 burst accounts. `decisions` has 0 rows, on the replica too. The replica is streaming, `async`, 0 bytes behind; its log shows the primary's restart and then "started streaming WAL" again. The hotel still has 256 reservations and 9 keys. Tests: 34 green, nothing in the app has changed.
 
+## Both or neither, by hand (Step 2)
+
+I played the app in two psql sessions (`two-databases.md`). Omar's one night on R8, 24 December, has a stay price of 120 and a deposit of 36.
+
+One after the other (R901): the hotel database committed, then the payments session ended without its COMMIT. R901 stayed Confirmed, with no payment, and Omar still had 500.00. Nothing recorded that the two belonged together; I deleted R901 by hand.
+
+Promises first (R902): `PREPARE TRANSACTION` on both, then both sessions quit. Reopened, both promises were still listed in `pg_prepared_xacts`, R902 was invisible and Omar still showed 500.00. I wrote the decision, then `COMMIT PREPARED` on both: R902 Confirmed, 36 taken, Omar at 464.00, nothing left prepared. The replica never listed the promise; it showed R902 once it was committed.
+
