@@ -72,3 +72,30 @@ Hotel-Read-From: replica
 The booking was committed on the primary and Maya was told 201. Her refresh went to the replica, which answered truthfully about the rows it had: there was no R362 yet. Nothing was broken; it was 13 696 bytes behind. Normally that lasts about a millisecond, so she would see this rarely, and it would never reproduce when she reported it. That is the worst kind of bug.
 
 A search that missed the cache read the replica too (`Hotel-Read-From: replica`). The same search again came from Redis, with no header.
+
+## Her own reads go to the primary
+
+A booking (201) or a cancel (204) now sets the cookie `hotel-wrote-at` with the time of the write, kept 5 seconds. While a client sends it back, its booking page and its searches read the primary. With the replica's replay paused again, and curl keeping the cookie as a browser would (`-c` to store it, `-b` to send it):
+
+```text
+HTTP/1.1 201 Created
+Set-Cookie: hotel-wrote-at=1796533055205; max-age=5; path=/; samesite=lax; httponly
+{"id":"R363","status":"Confirmed","notificationFailed":false}
+Maya's refresh, cookie sent back:  200 OK         Hotel-Read-From: primary  {"id":"R363",...,"status":"Confirmed"}
+anybody else, no cookie:           404 Not Found  Hotel-Read-From: replica  There is no reservation R363.
+Maya again 6 s later, same jar:    404 Not Found  Hotel-Read-From: replica  There is no reservation R363.
+```
+
+Then Maya cancelled R363, again with the replica paused:
+
+```text
+HTTP/1.1 204 No Content
+Set-Cookie: hotel-wrote-at=1796533062738; max-age=5; path=/; samesite=lax; httponly
+Maya's refresh, cookie sent back:  200 OK  Hotel-Read-From: primary  {"id":"R363",...,"status":"Cancelled"}
+anybody else, no cookie:           200 OK  Hotel-Read-From: replica  {"id":"R363",...,"status":"Confirmed"}
+-- replay resumed; no cookie:      200 OK  Hotel-Read-From: replica  {"id":"R363",...,"status":"Cancelled"}
+```
+
+The cancel shows the other face of a replica that is behind. It does not only miss new rows; it shows old values as if they were current. Without the cookie the replica said Confirmed for a reservation that was already cancelled. Maya, who made the change, always saw it; nobody else is promised more than "a moment behind".
+
+Six seconds after her booking the cookie had expired, and the replica (still paused) answered 404 even to her. The promise rests on a bet: that the replica is never more than 5 seconds behind. I measured at most about 150 ms, but a replica that is paused, restarting or buried under a huge burst breaks that bet. ADR-006 says what then.

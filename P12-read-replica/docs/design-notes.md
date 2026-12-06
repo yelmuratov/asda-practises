@@ -637,3 +637,13 @@ New test `A_booking_can_be_read_back` passes. `A_guest_sees_her_own_booking_whil
 
 Live, with the replica's replay paused, Maya booked R362 and her refresh got 404 from the replica, 13 696 bytes behind. After resuming: 200, from the replica (`replica-lag.md`). The refresh said 404 because it read a copy that had not yet applied her commit. Her booking existed only on the primary for that moment.
 
+## Read your own writes (Step 4)
+
+`Api/ReadYourWrites.cs`: after a 201 from a booking or a 204 from a cancel, `Remember` sets the cookie `hotel-wrote-at` (milliseconds since 1970, `max-age` 5 s, HttpOnly, SameSite=Lax). `Choose` sends the booking page and the search's cache miss to the primary while the cookie is younger than the window, and to the replica otherwise. A cookie it cannot read counts as none. The clock is a `TimeProvider`, so a test can move it. The window is `HOTEL_READ_YOUR_WRITES_SECONDS` (default 5), about 30 times the worst lag I measured.
+
+The note lives in a cookie, not in the app's memory, because there can be two copies of the app (P09), and a cookie reaches whichever one answers. It ends with the device: on her laptop Maya is a reader like anybody else.
+
+Two new tests: `Someone_who_has_not_written_reads_the_replica` and `Her_reads_go_back_to_the_replica_when_the_window_ends` (4.9 s: primary; 5.1 s: replica). With them the Step 3 test passes: 33 green. With `Choose` always answering the replica, the Step 3 test and the window test failed; put back, 33 green.
+
+Live, with the replica's replay paused: Maya's refresh came from the primary (200), anybody else's from the replica (404), and her own 6 s later from the replica (404). After a cancel, the replica still said Confirmed to everyone else while she saw Cancelled (`replica-lag.md`). `openapi.yaml` is 1.4.0: `GET /reservations/{id}`, `ReservationDetails`, `Hotel-Read-From` on reads and `Set-Cookie` on the 201 and the 204.
+

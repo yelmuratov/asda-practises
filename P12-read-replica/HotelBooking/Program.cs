@@ -119,7 +119,12 @@ void RunApi()
         return false;
     }
 
-    HotelApi.Map(app, rooms, UnitOfWork, Reads, stats, cache, notifications);
+    // P12: how long a guest's own reads stay on the primary after she writes. It must be far longer than
+    // the lag measured in Step 2 (about 150 ms at most); HOTEL_READ_YOUR_WRITES_SECONDS changes it.
+    var ownWrites = new ReadYourWrites(TimeProvider.System,
+        TimeSpan.FromSeconds(double.Parse(Environment.GetEnvironmentVariable("HOTEL_READ_YOUR_WRITES_SECONDS") ?? "5", CultureInfo.InvariantCulture)));
+
+    HotelApi.Map(app, rooms, UnitOfWork, Reads, ownWrites, stats, cache, notifications);
 
     // P11: idempotency keys are kept 24 hours, far longer than any client keeps retrying, then deleted:
     // once when the app starts and every hour after, so a key lives 24 to 25 hours. A failed cleanup is

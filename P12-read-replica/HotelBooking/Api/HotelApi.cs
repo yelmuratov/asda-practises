@@ -56,15 +56,15 @@ public static class HotelApi
         return read.Result;
     }
 
-    public static void Map(WebApplication app, IReadOnlyList<Room> rooms, UnitOfWork unitOfWork, ReadWork reads, Stats stats,
-        AvailabilityCache cache, ICountingNotificationSender? notifications = null)
+    public static void Map(WebApplication app, IReadOnlyList<Room> rooms, UnitOfWork unitOfWork, ReadWork reads, ReadYourWrites ownWrites,
+        Stats stats, AvailabilityCache cache, ICountingNotificationSender? notifications = null)
     {
         // The contract itself, so a client can read it from the running app.
         app.MapGet("/openapi.yaml", () => Results.Text(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "openapi.yaml")), "application/yaml"));
 
         app.MapGet("/stats", () => Results.Json(stats.Answer(notifications?.Counts())));
 
-        app.MapGet("/rooms/availability", (HttpResponse response, string? checkIn, string? checkOut, string? limit, string? after) =>
+        app.MapGet("/rooms/availability", (HttpRequest request, HttpResponse response, string? checkIn, string? checkOut, string? limit, string? after) =>
         {
             if (ParseDate(checkIn) is not { } start || ParseDate(checkOut) is not { } end) return Problem(400, "InvalidDates", DateDetail);
             var stay = new DateRange(start, end);
@@ -84,8 +84,9 @@ public static class HotelApi
                 return Page(rooms.Where(room => numbers.Contains(room.Number))); // no unit of work, no database
             }
             stats.AddCacheMiss();
-            // P12: a search may be a moment old, so a miss reads the replica (a read: no transaction).
-            return Answered(response, reads(ReadFrom.Replica, service =>
+            // P12: a search may be a moment old, so a miss reads the replica (a read: no transaction),
+            // unless this client has just booked or cancelled.
+            return Answered(response, reads(ownWrites.Choose(request), service =>
             {
                 var free = service.FindFreeRooms(stay);
                 cache.Set(key, string.Join(",", free.Select(room => room.Number).Order(StringComparer.Ordinal)));
@@ -163,14 +164,19 @@ public static class HotelApi
             });
             // Invalidate only after the unit of work, when the booking is saved in PostgreSQL. Raised earlier,
             // a search in between could store the old answer under the new version. 409 and 400 changed nothing.
-            if (answer is IStatusCodeHttpResult { StatusCode: 201 }) cache.Invalidate();
+            if (answer is IStatusCodeHttpResult { StatusCode: 201 })
+            {
+                cache.Invalidate();
+                ownWrites.Remember(request.HttpContext.Response); // P12: her next reads go to the primary for a while
+            }
             return answer;
         });
 
-        // P12: one reservation, the guest's booking page. It may be a moment old, so it reads the replica.
+        // P12: one reservation, the guest's booking page. It may be a moment old, so it reads the replica,
+        // except for a guest who has just written: she reads the primary, which certainly has her change.
         // No guest name or email in it: an id is easy to guess (R101, R102, ...).
-        app.MapGet("/reservations/{id}", (HttpResponse response, string id) =>
-            Answered(response, reads(ReadFrom.Replica, service => service.FindReservation(id) is { } found
+        app.MapGet("/reservations/{id}", (HttpRequest request, HttpResponse response, string id) =>
+            Answered(response, reads(ownWrites.Choose(request), service => service.FindReservation(id) is { } found
                 ? Results.Json(new
                 {
                     id = found.Id,
@@ -181,12 +187,16 @@ public static class HotelApi
                 })
                 : Problem(404, "NotFound", $"There is no reservation {id}."))));
 
-        app.MapDelete("/reservations/{id}", (string id) =>
+        app.MapDelete("/reservations/{id}", (HttpResponse response, string id) =>
         {
             var answer = unitOfWork((service, _) => service.Cancel(id)
                 ? Results.NoContent()
                 : Problem(404, "NotFound", $"There is no confirmed reservation {id}."));
-            if (answer is IStatusCodeHttpResult { StatusCode: 204 }) cache.Invalidate(); // after the cancel is saved
+            if (answer is IStatusCodeHttpResult { StatusCode: 204 })
+            {
+                cache.Invalidate(); // after the cancel is saved
+                ownWrites.Remember(response); // a cancel is a write too
+            }
             return answer;
         });
     }

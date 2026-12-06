@@ -42,8 +42,9 @@ public class ApiTests
     // P12: replicaIsBehind gives the app a replica that never receives a write, like a real replica whose
     // replay is paused. Otherwise the replica is the primary's own store, a replica that is never behind,
     // which is what every test before P12 assumes.
+    // clock moves the read-your-writes window by hand.
     private static async Task<(HttpClient Client, InMemoryReservationStore Store)> NewClientWithStore(int slowStepMs = 0,
-        INotificationSender? sender = null, bool replicaIsBehind = false)
+        INotificationSender? sender = null, bool replicaIsBehind = false, TimeProvider? clock = null)
     {
         var stats = new Stats();
         var store = new InMemoryReservationStore();
@@ -58,12 +59,20 @@ public class ApiTests
         HotelApi.Map(app, Rooms,
             work => work(service, keys), // a list in memory has nothing to save at the end of a request
             (wanted, work) => new ReadAnswer(work(wanted == ReadFrom.Primary ? service : replica), wanted),
+            new ReadYourWrites(clock ?? TimeProvider.System, TimeSpan.FromSeconds(5)),
             stats, new AvailabilityCache(new InMemoryKeyValueStore()));
         await app.StartAsync();
         return (app.GetTestClient(), store);
     }
 
     private static async Task<HttpClient> NewClient() => (await NewClientWithStore()).Client;
+
+    // P12: a clock the test moves by hand, for the read-your-writes window.
+    private class TestClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = new(2026, 11, 12, 9, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
 
     // P12: a GET that sends back the cookie an earlier answer set, the way a browser would.
     private static HttpRequestMessage Read(string path, HttpResponseMessage? after = null)
@@ -255,5 +264,33 @@ public class ApiTests
 
         Assert.Equal(HttpStatusCode.OK, page.StatusCode);
         Assert.Equal("primary", AnsweredBy(page));
+    }
+
+    // P12 Step 4: someone with no cookie (Omar, or Maya on her laptop) reads the replica, which is truthfully behind.
+    [Fact]
+    public async Task Someone_who_has_not_written_reads_the_replica()
+    {
+        var (client, _) = await NewClientWithStore(replicaIsBehind: true);
+        await client.PostAsJsonAsync("/reservations", Maya);
+
+        var page = await client.GetAsync("/reservations/R101");
+
+        Assert.Equal(HttpStatusCode.NotFound, page.StatusCode);
+        Assert.Equal("replica", AnsweredBy(page));
+    }
+
+    // P12 Step 4: the window ends, and her reads go back to the replica.
+    [Fact]
+    public async Task Her_reads_go_back_to_the_replica_when_the_window_ends()
+    {
+        var clock = new TestClock();
+        var (client, _) = await NewClientWithStore(replicaIsBehind: true, clock: clock);
+        var booked = await client.PostAsJsonAsync("/reservations", Maya);
+
+        clock.Now += TimeSpan.FromSeconds(4.9);
+        Assert.Equal("primary", AnsweredBy(await client.SendAsync(Read("/reservations/R101", after: booked))));
+
+        clock.Now += TimeSpan.FromSeconds(0.2); // 5.1 s after the booking: the window has ended
+        Assert.Equal("replica", AnsweredBy(await client.SendAsync(Read("/reservations/R101", after: booked))));
     }
 }
