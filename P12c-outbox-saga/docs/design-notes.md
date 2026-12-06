@@ -889,3 +889,34 @@ Live (`clash-report.md`): on R384, late checkout 200 {"A":1}, early check-in 409
 
 If the hotel could keep its own money, I would move the booking and its deposit back inside one database. A guest's account would be a table next to the reservations, and the booking would be one transaction: no saga, no Pending, no refunds and no in-tray.
 
+## After
+
+Run on 2026-12-06:
+- Checks: 47 passed, 0 failed (9 behaviour, 3 architecture, 21 API, 2 retry, 3 outbox, 5 saga, 4 version), three runs in a row. From P12b's 38:
+  - removed: P10's 4 queue tests, P11's retry of `notificationFailed: true`, and the 2 two-phase commit tests;
+  - added: 3 outbox, 5 saga, 1 repeat while unfinished, 4 version and 3 special-request tests.
+- `--demo` prints the same nine lines as Before, now through the saga over lists. `--race` prints "Only one guest has R7."
+- The hotel has 271 reservations (highest app id R389): R380 to R389 from this practice, and none is Pending.
+- A last booking after Step 5's new columns, through PostgreSQL: Ali's three nights again, 402. R389 was held, declined (`c-R389`) and released; it reads back with `specialRequest` null and version `{}`, and the app's log had no errors. `saga_runs`: 1 done, 4 compensated, 1 stuck.
+
+I also updated:
+- `requirements.md`: R2 (the saga), R6 (the outbox) and a new R7 (the special request).
+- `contexts.md`: the deposit row, Pending, the card company's two calls, the event through the outbox, and "Sent" as an `emails` row.
+- `openapi.yaml`, now 1.6.0.
+
+## Check and hand-over
+
+Checked on 2026-12-06 against the P12c checklist:
+
+- [x] Checks: 47 green (the sheet counts 48 from its own P12b; ours differ by our own P12b tests and by the five P10/P11/P12b tests retired above).
+- [x] No email owed by nobody: `SELECT count(*) FROM outbox WHERE NOT sent` is 0. All four notes (9001 to 9004) are in `emails` once each. The broker's stream holds 5 entries (9003 twice) and 0 pending.
+- [x] No booking held by nobody: the in-tray lists only R387, stuck on purpose (Nora's 72, card closed). No reservation is Pending.
+- [x] The money adds up for every guest: 500 (Ali 100), minus P12b's deposits, minus charges, plus refunds:
+  - Maya 212.00 = 500 − 216 − 144 + 72
+  - Nora 284.00 = 500 − 144 − 72 (closed)
+  - Omar 248.00 = 500 − 252
+  - Ali 100.00
+- [x] The notes: `docs/outbox-trace.md`, `docs/saga-trace.md`, `docs/clash-report.md` and ADR-008, with ADR-007 marked superseded.
+
+The replica was streaming, `async`, 0 bytes behind, and it has every table added by hand: `outbox`, `emails`, `saga_runs`, `clashes`, the new columns and the new overlap rule. R8 is back in service; Nora's card stays closed. Then everything was stopped with `docker compose down` (without `-v`). P13 starts from this data: the hotel, the replica, payments and the broker keep their volumes.
+
