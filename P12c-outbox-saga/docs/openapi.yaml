@@ -195,6 +195,52 @@ paths:
         "404":
           $ref: "#/components/responses/Problem"
           description: NotFound when there is no confirmed reservation with this id.
+  /reservations/{id}/special-request:
+    put:
+      operationId: editSpecialRequest
+      summary: Change the guest's special request (since 1.6.0)
+      description: >-
+        The body carries the new text and basedOn: the version of the copy the client changed, one counter
+        per machine that has changed this request (a version vector). This app is machine A. A client that
+        keeps its own copy while offline (the front desk's tablet) counts its own changes under its own name.
+        basedOn is compared with the stored version counter by counter, never by a clock: the same or newer is
+        stored and counted (A + 1); older is refused; neither older nor newer is a clash, and both sides are
+        kept for the front desk. The same edit sent again after its answer was lost answers 200 again.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+          example: R101
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SpecialRequestEdit" }
+            example: { specialRequest: late checkout, basedOn: {} }
+      responses:
+        "200":
+          description: Stored, with the version it now has.
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/Set-Cookie" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SpecialRequest" }
+              example: { id: R101, specialRequest: late checkout, version: { A: 1 } }
+        "400":
+          $ref: "#/components/responses/Problem"
+          description: >-
+            InvalidRequest when the body is not that JSON, specialRequest is empty or longer than 200 characters,
+            a counter is not a whole number from 0, or basedOn counts more changes on machine A than A has made.
+        "404":
+          $ref: "#/components/responses/Problem"
+          description: NotFound when there is no confirmed reservation with this id (a Pending or Cancelled one included).
+        "409":
+          $ref: "#/components/responses/Problem"
+          description: >-
+            VersionStale when basedOn is older than the stored version: read the reservation again, then change it.
+            EditClash when basedOn and the stored version each have a change the other never saw. Nothing is
+            overwritten; both are kept, and the front desk decides. Sending the same edit again keeps it once.
 components:
   headers:
     Hotel-Read-From:
@@ -266,6 +312,28 @@ components:
           description: >-
             Pending (since 1.6.0) while the booking is still being made; it holds the room. Cancelled is a
             cancelled booking or, since 1.6.0, one that was never made (deposit declined, room withdrawn).
+        specialRequest: { type: [string, "null"], minLength: 1, maxLength: 200, description: "Since 1.6.0. null: nothing asked for." }
+        version: { $ref: "#/components/schemas/Version" }
+    Version:
+      type: object
+      description: >-
+        Since 1.6.0. How many changes each machine has made to the special request, e.g. {"A": 1, "B": 1};
+        a machine that is missing has made none. {} before any change.
+      additionalProperties: { type: integer, format: int32, minimum: 0 }
+      propertyNames: { minLength: 1, maxLength: 20 }
+    SpecialRequestEdit:
+      type: object
+      required: [specialRequest, basedOn]
+      properties:
+        specialRequest: { type: [string, "null"], minLength: 1, maxLength: 200 }
+        basedOn: { $ref: "#/components/schemas/Version" }
+    SpecialRequest:
+      type: object
+      required: [id, specialRequest, version]
+      properties:
+        id: { type: string, example: R101 }
+        specialRequest: { type: [string, "null"] }
+        version: { $ref: "#/components/schemas/Version" }
     Stats:
       type: object
       required: [searches, databaseQueries, cacheHits, cacheMisses]
@@ -286,7 +354,7 @@ components:
         title:
           type: string
           enum: [Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound, IdempotencyKeyReused, DepositDeclined, NotBooked,
-            RoomWithdrawn, DepositUnconfirmed, BookingInProgress]
+            RoomWithdrawn, DepositUnconfirmed, BookingInProgress, VersionStale, EditClash]
           description: >-
             The name of the error. Clients compare this value; detail is a sentence for people and may change.
             New titles can be added in a later version, so treat a title you do not know as a generic error for

@@ -25,6 +25,11 @@ public class Reservation
     public DateRange Stay { get; }
     public ReservationStatus Status { get; private set; }
 
+    // P12c Step 5: what the guest asked for (null: nothing), and the version: one counter per machine that
+    // changed it. Changed only through BookingService.EditSpecialRequest.
+    public string? SpecialRequest { get; set; }
+    public IReadOnlyDictionary<string, int> Version { get; set; } = new Dictionary<string, int>();
+
     // A reservation that holds the same room and shares a night blocks a request.
     public bool Blocks(Room room, DateRange stay) =>
         HoldsTheRoom.Contains(Status) && Room == room && Stay.Overlaps(stay);

@@ -245,7 +245,8 @@ public class ApiTests
         var missing = await client.GetAsync("/reservations/R999");
 
         Assert.Equal(HttpStatusCode.OK, page.StatusCode);
-        Assert.Equal("""{"id":"R101","room":"R7","checkIn":"2026-11-12","checkOut":"2026-11-14","status":"Confirmed"}""", await page.Content.ReadAsStringAsync());
+        Assert.Equal("""{"id":"R101","room":"R7","checkIn":"2026-11-12","checkOut":"2026-11-14","status":"Confirmed","specialRequest":null,"version":{}}""",
+            await page.Content.ReadAsStringAsync()); // the last two since P12c Step 5
         Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
         Assert.Equal("NotFound", await Title(missing));
     }
@@ -361,5 +362,53 @@ public class ApiTests
         Assert.Equal("BookingInProgress", await Title(repeat));
         Assert.Equal("1", repeat.Headers.GetValues("Retry-After").Single());
         Assert.Equal(1, store.Count); // still the one Pending reservation
+    }
+
+    // P12c Step 5: an edit of R101's special request, based on the version the client's copy had.
+    private static Task<HttpResponseMessage> EditRequest(HttpClient client, string? text, Dictionary<string, int> basedOn) =>
+        client.PutAsJsonAsync("/reservations/R101/special-request", new { specialRequest = text, basedOn });
+
+    [Fact]
+    public async Task An_edit_based_on_the_stored_version_is_accepted_and_counted()
+    {
+        var client = await NewClient();
+        await client.PostAsJsonAsync("/reservations", Maya);
+
+        var accepted = await EditRequest(client, "late checkout", []);
+
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+        Assert.Equal("""{"id":"R101","specialRequest":"late checkout","version":{"A":1}}""", await accepted.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task An_edit_based_on_an_older_version_is_refused()
+    {
+        var client = await NewClient();
+        await client.PostAsJsonAsync("/reservations", Maya);
+        await EditRequest(client, "late checkout", []);
+
+        var stale = await EditRequest(client, "early check-in", []); // her phone's copy, from before the late checkout
+
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Equal("VersionStale", await Title(stale));
+    }
+
+    [Fact]
+    public async Task Two_edits_that_never_saw_each_other_are_both_kept()
+    {
+        var (client, store) = await NewClientWithStore();
+        await client.PostAsJsonAsync("/reservations", Maya);
+        await EditRequest(client, "late checkout", []); // machine A: now {"A":1}
+
+        var clash = await EditRequest(client, "extra bed", new() { ["B"] = 1 }); // the tablet, machine B, offline
+
+        Assert.Equal(HttpStatusCode.Conflict, clash.StatusCode);
+        Assert.Equal("EditClash", await Title(clash));
+        var kept = Assert.Single(store.Clashes);
+        Assert.Equal(("R101", "late checkout", "extra bed"), (kept.ReservationId, kept.KeptRequest, kept.OtherRequest));
+        Assert.Equal(new Dictionary<string, int> { ["A"] = 1 }, kept.KeptVersion);
+        Assert.Equal(new Dictionary<string, int> { ["B"] = 1 }, kept.OtherVersion);
+        var page = await client.GetFromJsonAsync<Dictionary<string, object>>("/reservations/R101");
+        Assert.Equal("late checkout", page?["specialRequest"].ToString()); // the reservation keeps what it had
     }
 }

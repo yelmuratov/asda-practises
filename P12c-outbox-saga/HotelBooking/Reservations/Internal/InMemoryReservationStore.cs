@@ -45,4 +45,37 @@ public class InMemoryReservationStore : IReservationStore
     {
         lock (_gate) return _rows.Count(row => row.Blocks(room, stay));
     }
+
+    // P12c Step 5: the clashes table, in a list.
+    public List<Clash> Clashes { get; } = [];
+
+    public SpecialRequestState? LockSpecialRequest(string reservationId)
+    {
+        lock (_gate)
+            return _rows.FirstOrDefault(row => row.Id == reservationId) is { } found
+                ? new SpecialRequestState(found.Status, found.SpecialRequest, found.Version)
+                : null;
+    }
+
+    public void WriteSpecialRequest(string reservationId, string? text, IReadOnlyDictionary<string, int> version)
+    {
+        lock (_gate)
+        {
+            var reservation = _rows.First(row => row.Id == reservationId);
+            reservation.SpecialRequest = text;
+            reservation.Version = version;
+        }
+    }
+
+    public void KeepClash(string reservationId, SpecialRequestState kept, string? otherText, IReadOnlyDictionary<string, int> otherVersion)
+    {
+        lock (_gate)
+        {
+            var clash = new Clash(reservationId, kept.Text, kept.Version, otherText, otherVersion);
+            // The same edit from the same machine is one clash (UNIQUE in the clashes table).
+            if (!Clashes.Any(seen => seen.ReservationId == reservationId && seen.OtherRequest == otherText
+                    && seen.OtherVersion.OrderBy(pair => pair.Key).SequenceEqual(otherVersion.OrderBy(pair => pair.Key))))
+                Clashes.Add(clash);
+        }
+    }
 }

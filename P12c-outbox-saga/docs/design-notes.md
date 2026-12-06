@@ -869,3 +869,19 @@ Live (`saga-trace.md`):
 - Maya's R388, with an open card: "now compensated", a charge and its refund, and her balance back to 212.00.
 - With no app running, R387's Pending hold made PostgreSQL refuse a booking of R8 typed in psql.
 
+## One counter per machine (Step 5)
+
+Decisions:
+- The special request and its version are two new columns on `reservations` (`special_request` up to 200 characters, `version` jsonb `{}`), added by hand on the live database. Clashes go into a new `clashes` table, where the same edit from the same machine is kept once (`UNIQUE NULLS NOT DISTINCT`).
+- This app is machine A. Two copies of it on one database are still one machine, because they share one copy of every booking. Only the tablet, which keeps its own copy offline, is a second machine.
+- The edit reads the row `FOR UPDATE`, so two edits at the same moment are compared one after the other.
+- The version is in the body, not in an `If-Match` header: this write has four answers (stored, stale, clash, invalid), and the clash answer writes something.
+- So the unit of work now commits whatever the answer, and only an exception rolls back. The cancel was the only other user, and its 404 writes nothing. The booking's old reason for rolling back errors (P11's key) went with the saga.
+- An edit is only for a Confirmed reservation: a Pending one belongs to its saga, and a Cancelled one is history (404).
+- The booking page shows `specialRequest` and `version` too: two new fields, contract 1.6.0. A 200 sets P12's read-your-writes cookie, so Maya sees her own change, not the replica's old version.
+- Parsing is strict: text 1 to 200 characters, counted as PostgreSQL counts them, or null; counters whole numbers from 0 that fit in 32 bits; machine names 1 to 20 characters (my limit, so a version cannot grow without bound).
+
+Checks: 47 green (40 + 4 version tests + 3 API tests). Writing a clash over the stored request (last write wins) failed exactly the clash test; writing a stale copy over it failed exactly the stale test.
+
+Live (`clash-report.md`): on R384, late checkout 200 {"A":1}, early check-in 409 VersionStale, the tablet's extra bed 409 EditClash with both kept. Then the tablet's synced edit {"A":1,"B":1} was stored as {"A":2,"B":1}.
+

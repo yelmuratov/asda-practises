@@ -22,6 +22,9 @@ CREATE TABLE reservations (
     -- P12c: Pending is a booking whose saga is still running. It holds the room like Confirmed.
     status      text NOT NULL CHECK (status IN ('Pending', 'Confirmed', 'Cancelled')),
     CHECK (check_out > check_in),       -- a stay has at least one night
+    -- P12c Step 5: what the guest asked for (NULL: nothing), and one counter per machine that changed it.
+    special_request text CHECK (char_length(special_request) BETWEEN 1 AND 200),
+    version         jsonb NOT NULL DEFAULT '{}',
 
     -- P09: the booking rule itself. A room never has two Confirmed reservations sharing a night,
     -- whatever writes the row: the app, a second copy of it, a script or someone in psql.
@@ -104,5 +107,18 @@ CREATE TABLE saga_runs (
     outcome        text CHECK (outcome IN ('Booked', 'DepositDeclined', 'RoomWithdrawn', 'DepositUnconfirmed')),
     note           text,                       -- why a run is stuck, for the person who reads the in-tray
     updated_at     timestamptz NOT NULL DEFAULT now()
+);
+
+-- P12c Step 5: two edits of one special request made without seeing each other. Both are kept here for the
+-- front desk to decide; the reservation keeps the one it had. The same edit sent twice is one clash.
+CREATE TABLE clashes (
+    id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    reservation_id text NOT NULL,
+    kept_request   text,
+    kept_version   jsonb NOT NULL,
+    other_request  text,
+    other_version  jsonb NOT NULL,
+    noticed_at     timestamptz NOT NULL DEFAULT now(),
+    UNIQUE NULLS NOT DISTINCT (reservation_id, other_version, other_request)
 );
 

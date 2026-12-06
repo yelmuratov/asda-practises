@@ -73,4 +73,22 @@ public class CountingReservationStore(IReservationStore store, Stats stats) : IR
         stats.AddDatabaseQuery();
         return store.CountHolding(room, stay);
     }
+
+    public SpecialRequestState? LockSpecialRequest(string reservationId)
+    {
+        stats.AddDatabaseQuery();
+        return store.LockSpecialRequest(reservationId);
+    }
+
+    public void WriteSpecialRequest(string reservationId, string? text, IReadOnlyDictionary<string, int> version)
+    {
+        stats.AddDatabaseQuery();
+        store.WriteSpecialRequest(reservationId, text, version);
+    }
+
+    public void KeepClash(string reservationId, SpecialRequestState kept, string? otherText, IReadOnlyDictionary<string, int> otherVersion)
+    {
+        stats.AddDatabaseQuery();
+        store.KeepClash(reservationId, kept, otherText, otherVersion);
+    }
 }

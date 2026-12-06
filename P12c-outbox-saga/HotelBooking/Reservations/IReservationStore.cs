@@ -21,4 +21,12 @@ public interface IReservationStore
     // P12c: how many reservations hold the room (Pending or Confirmed) for a night of the stay. Was
     // CountConfirmed until Pending held rooms too.
     int CountHolding(Room room, DateRange stay);
+
+    // P12c Step 5: the special request and its version, locked until the transaction ends, so two edits of one
+    // booking at the same moment are compared one after the other. Null if there is no such reservation.
+    SpecialRequestState? LockSpecialRequest(string reservationId);
+    void WriteSpecialRequest(string reservationId, string? text, IReadOnlyDictionary<string, int> version);
+
+    // Keeps both sides of a clash. The same clash sent twice is kept once.
+    void KeepClash(string reservationId, SpecialRequestState kept, string? otherText, IReadOnlyDictionary<string, int> otherVersion);
 }

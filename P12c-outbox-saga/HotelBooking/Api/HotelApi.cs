@@ -28,6 +28,11 @@ public static class HotelApi
     private const string BodyDetail = "The body must be JSON with guestName, guestEmail, room, checkIn and checkOut.";
     private const string DateDetail = "checkIn and checkOut must be dates such as 2026-11-12.";
 
+    // P12c Step 5: the special request.
+    public const int SpecialRequestLimit = 200;
+    private const string EditDetail = "The body must be JSON with specialRequest (1 to 200 characters, or null) and basedOn "
+        + "(an object of machine names, 1 to 20 characters, to whole numbers from 0).";
+
     // Problem details (RFC 9457): every error has the same three keys; clients compare the title.
     public static IResult Problem(int status, string title, string detail) =>
         Results.Json(new { title, status, detail }, contentType: "application/problem+json", statusCode: status);
@@ -65,6 +70,46 @@ public static class HotelApi
         return answer.Refused == "Unavailable"
             ? Problem(409, "Unavailable", "The room is booked, or out of service, for at least one night of this stay.")
             : Problem(400, "InvalidDates", "checkOut must be after checkIn.");
+    }
+
+    // P12c Step 5: what happened to one edit of a special request.
+    private static IResult EditToHttp(SpecialRequestEdit edit, string reservationId) => edit.Outcome switch
+    {
+        "Applied" => Results.Json(new { id = reservationId, specialRequest = edit.Text, version = edit.Version }, statusCode: 200),
+        "Stale" => Problem(409, "VersionStale", "Your copy is older than the reservation's: read it again, then make your change."),
+        "Clash" => Problem(409, "EditClash", "This change and the reservation's were made without seeing each other. "
+            + "Both are kept; the front desk will decide."),
+        "Ahead" => Problem(400, "InvalidRequest", $"basedOn counts changes on machine {Versions.Machine} that machine {Versions.Machine} never made."),
+        _ => Problem(404, "NotFound", $"There is no confirmed reservation {reservationId}."),
+    };
+
+    // P12c Step 5: the special request and the version it was based on, or null when the body is not that.
+    private static (string? Text, IReadOnlyDictionary<string, int> BasedOn)? ParseEdit(JsonElement body)
+    {
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("specialRequest", out var text)
+            || !body.TryGetProperty("basedOn", out var basedOn) || basedOn.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        // null is the only way to say "nothing": an empty text is refused, not kept as a second "nothing". The
+        // length is counted in characters, as PostgreSQL's char_length does, so an emoji counts once.
+        if (text.ValueKind != JsonValueKind.Null
+            && (text.ValueKind != JsonValueKind.String || text.GetString()!.EnumerateRunes().Count() is < 1 or > SpecialRequestLimit))
+        {
+            return null;
+        }
+        var version = new Dictionary<string, int>();
+        foreach (var machine in basedOn.EnumerateObject())
+        {
+            // A counter is a whole number from 0 that fits in 32 bits: TryGetInt32 refuses 1.5 and 1e10.
+            if (machine.Name.Length is < 1 or > 20 || machine.Value.ValueKind != JsonValueKind.Number
+                || !machine.Value.TryGetInt32(out var count) || count < 0)
+            {
+                return null;
+            }
+            version[machine.Name] = count;
+        }
+        return (text.ValueKind == JsonValueKind.Null ? null : text.GetString(), version);
     }
 
     // Says which database answered, then gives the answer.
@@ -177,8 +222,31 @@ public static class HotelApi
                     checkIn = found.Stay.CheckIn,
                     checkOut = found.Stay.CheckOut,
                     status = found.Status.ToString(),
+                    specialRequest = found.SpecialRequest, // P12c Step 5
+                    version = found.Version,
                 })
                 : Problem(404, "NotFound", $"There is no reservation {id}."))));
+
+        // P12c Step 5: the guest's special request, with the version the client's copy was based on. Machine A
+        // (this app) counts every change it accepts; a stale copy is refused and a clash is kept for the front desk.
+        app.MapPut("/reservations/{id}/special-request", async (HttpRequest request, HttpResponse response, string id) =>
+        {
+            if (!request.HasJsonContentType()) return Problem(400, "InvalidRequest", EditDetail);
+            JsonElement body;
+            try
+            {
+                body = (await JsonDocument.ParseAsync(request.Body)).RootElement;
+            }
+            catch (JsonException)
+            {
+                return Problem(400, "InvalidRequest", EditDetail);
+            }
+            if (ParseEdit(body) is not { } edit) return Problem(400, "InvalidRequest", EditDetail);
+            var answer = unitOfWork(service => EditToHttp(service.EditSpecialRequest(id, edit.Text, edit.BasedOn), id));
+            if (answer is IStatusCodeHttpResult { StatusCode: 200 })
+                ownWrites.Remember(response); // P12: her next read must show the new version, not the replica's old one
+            return answer;
+        });
 
         app.MapDelete("/reservations/{id}", (HttpResponse response, string id) =>
         {

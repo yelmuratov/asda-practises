@@ -1,3 +1,4 @@
+using System.Text.Json;
 using HotelBooking.Rooms;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -15,6 +16,16 @@ public class ReservationRow
     public DateOnly CheckIn { get; set; }
     public DateOnly CheckOut { get; set; }
     public required string Status { get; set; }
+    public string? SpecialRequest { get; set; }   // P12c Step 5
+    public string Version { get; set; } = "{}";    // jsonb, as text: {"A":1}
+}
+
+// P12c Step 5: a reservation's status, special request and version as the locking SELECT reads them.
+public class SpecialRequestRow
+{
+    public required string Status { get; init; }
+    public string? Text { get; init; }
+    public required string Version { get; init; }
 }
 
 // The tables the Reservations module owns: the reservations and, since P11, the idempotency keys.
@@ -35,6 +46,8 @@ public class ReservationsDb(DbContextOptions<ReservationsDb> options) : DbContex
             table.Property(row => row.CheckIn).HasColumnName("check_in");
             table.Property(row => row.CheckOut).HasColumnName("check_out");
             table.Property(row => row.Status).HasColumnName("status");
+            table.Property(row => row.SpecialRequest).HasColumnName("special_request");
+            table.Property(row => row.Version).HasColumnName("version").HasColumnType("jsonb");
         });
         model.Entity<IdempotencyKeyRow>(table =>
         {
@@ -125,12 +138,43 @@ public class PostgresReservationStore(ReservationsDb db, IReadOnlyList<Room> roo
         var row = db.Reservations.Find(id);
         if (row is null) return null;
         var reservation = new Reservation(row.Id, new Guest(row.GuestName, row.GuestEmail),
-            rooms.First(room => room.Number == row.Room), new DateRange(row.CheckIn, row.CheckOut), Enum.Parse<ReservationStatus>(row.Status));
+            rooms.First(room => room.Number == row.Room), new DateRange(row.CheckIn, row.CheckOut), Enum.Parse<ReservationStatus>(row.Status))
+        {
+            SpecialRequest = row.SpecialRequest,
+            Version = ReadVersion(row.Version),
+        };
         loaded.Add((row, reservation));
         return reservation;
     }
 
     public int CountHolding(Room room, DateRange stay) => Holding(room, stay).Count();
+
+    // P12c Step 5. FOR UPDATE: a second edit of the same booking waits here until the first commits, and is
+    // then compared with what the first left, never with the same old version. AsEnumerable keeps EF Core
+    // from wrapping the statement in a query of its own.
+    public SpecialRequestState? LockSpecialRequest(string reservationId)
+    {
+        var row = db.Database.SqlQuery<SpecialRequestRow>(
+                $"SELECT status AS \"Status\", special_request AS \"Text\", version::text AS \"Version\" FROM reservations WHERE id = {reservationId} FOR UPDATE")
+            .AsEnumerable().FirstOrDefault();
+        return row is null ? null : new SpecialRequestState(Enum.Parse<ReservationStatus>(row.Status), row.Text, ReadVersion(row.Version));
+    }
+
+    public void WriteSpecialRequest(string reservationId, string? text, IReadOnlyDictionary<string, int> version) =>
+        db.Database.ExecuteSql(
+            $"UPDATE reservations SET special_request = {text}, version = CAST({JsonSerializer.Serialize(version)} AS jsonb) WHERE id = {reservationId}");
+
+    // ON CONFLICT DO NOTHING: the tablet sending the same edit twice is still one clash.
+    public void KeepClash(string reservationId, SpecialRequestState kept, string? otherText, IReadOnlyDictionary<string, int> otherVersion) =>
+        db.Database.ExecuteSql(
+            $"""
+            INSERT INTO clashes (reservation_id, kept_request, kept_version, other_request, other_version)
+            VALUES ({reservationId}, {kept.Text}, CAST({JsonSerializer.Serialize(kept.Version)} AS jsonb), {otherText}, CAST({JsonSerializer.Serialize(otherVersion)} AS jsonb))
+            ON CONFLICT DO NOTHING
+            """);
+
+    private static IReadOnlyDictionary<string, int> ReadVersion(string json) =>
+        JsonSerializer.Deserialize<Dictionary<string, int>>(json) ?? [];
 
     // The end of the request (or of a saga step): copy each loaded reservation's status to its row; EF Core
     // runs an UPDATE only for the rows that changed (a cancel, a confirm, a hold let go), and nothing after a search.

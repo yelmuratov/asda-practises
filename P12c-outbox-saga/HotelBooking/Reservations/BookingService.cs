@@ -58,6 +58,31 @@ public class BookingService(IReadOnlyList<Room> rooms, IReservationStore store, 
 
     public bool Cancel(string reservationId) => store.Find(reservationId)?.Cancel() ?? false;
 
+    // P12c Step 5: an edit of the special request says which version it was based on, and that is compared
+    // with the stored version counter by counter. Only a Confirmed reservation has a request to edit.
+    public SpecialRequestEdit EditSpecialRequest(string reservationId, string? text, IReadOnlyDictionary<string, int> basedOn)
+    {
+        var current = store.LockSpecialRequest(reservationId);
+        if (current is not { Status: ReservationStatus.Confirmed }) return new("NotFound");
+        // Only this machine counts its own changes: an edit that claims more of them than were made is wrong.
+        if (basedOn.GetValueOrDefault(Versions.Machine) > current.Version.GetValueOrDefault(Versions.Machine)) return new("Ahead");
+        switch (Versions.Compare(basedOn, current.Version))
+        {
+            case Comparison.Same or Comparison.Newer:
+                var version = Versions.Advance(basedOn, current.Version);
+                store.WriteSpecialRequest(reservationId, text, version);
+                return new("Applied", text, version);
+            case Comparison.Older:
+                // The same edit again after its answer was lost: it is already stored, so say so. Anything
+                // else missed a change, and writing it would wipe that change out without a word.
+                return current.Text == text ? new("Applied", current.Text, current.Version) : new("Stale");
+            default:
+                // Neither saw the other. A clock would pick one and drop the other; both are kept instead.
+                store.KeepClash(reservationId, current, text, basedOn);
+                return new("Clash");
+        }
+    }
+
     // P12: one reservation for the guest's booking page; null if there is none.
     public Reservation? FindReservation(string reservationId) => store.Find(reservationId);
 }

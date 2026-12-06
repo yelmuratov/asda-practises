@@ -113,9 +113,9 @@ void RunApi()
             new OutboxNotificationSender(db), slowStepMs), store);
     }
 
-    // One request (a cancel): a fresh store over its own DbContext; save what changed at the end. P11: in one
-    // transaction, committed only when the answer is not an error. An exception rolls back too (the
-    // transaction is disposed).
+    // One request (a cancel, an edit of a special request): a fresh store over its own DbContext; save what
+    // changed at the end, in one transaction. P12c: committed whatever the answer: a clash is kept on purpose
+    // and answered 409, and a 404 changed nothing. Only an exception rolls back (the transaction is disposed).
     IResult UnitOfWork(Func<BookingService, IResult> work)
     {
         using var db = databases.CreateDbContext();
@@ -123,8 +123,7 @@ void RunApi()
         var (service, store) = ServiceOn(db);
         var result = work(service);
         store.SaveChanges();
-        if (result is IStatusCodeHttpResult { StatusCode: >= 400 }) transaction.Rollback();
-        else transaction.Commit();
+        transaction.Commit();
         return result;
     }
 
