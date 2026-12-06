@@ -567,3 +567,14 @@ When the key was seen before but the stored hash differs from this request's has
 
 `tools/retry-booking.cs` uses the helper for real, as a phone that waits 0.5 s against an app that needs 1 s: two attempts with no answer, waits of 69 and 139 ms, and the third attempt got R360, one reservation (`retry-trace.md`).
 
+## ADR-005 (Step 7)
+
+`adr-005-idempotent-booking.md`. It records the decision, what it costs (a table, a cleanup timer, a transaction per request, a 24-hour lifetime that must not be shortened) and its limits:
+- a replay says Confirmed even after a cancel;
+- the email is queued before COMMIT, which the outbox in P17 fixes;
+- clients without a key are not protected.
+
+It also lists what I rejected: looking for a matching booking, telling clients not to retry, a key made by the server, storing the whole body, a key column in reservations, and retrying without jitter or a deadline.
+
+Writing it showed that `openapi.yaml` already promised a 24-hour lifetime that nothing enforced. I added the cleanup rather than drop the promise: `PostgresIdempotencyStore.DeleteOlderThan` runs on a timer when the app starts and every hour. A failed cleanup is only logged, because an exception on a timer thread would stop the app. On the database, with a 25-hour-old key and a 23-hour-old key planted by hand, starting the app printed "Idempotency keys older than 24 hours deleted: 1", and the 23-hour one stayed. 27 green.
+

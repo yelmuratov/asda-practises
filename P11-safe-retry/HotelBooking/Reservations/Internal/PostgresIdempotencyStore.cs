@@ -52,4 +52,9 @@ public class PostgresIdempotencyStore(ReservationsDb db) : IIdempotencyStore
         db.IdempotencyKeys.Remove(row);
         db.SaveChanges();
     }
+
+    // Deletes the keys first seen longer ago than maxAge and says how many (ADR-005: 24 hours). A key deleted
+    // too early turns a late retry back into a new booking, which P09's rule then refuses with 409.
+    public static int DeleteOlderThan(ReservationsDb db, TimeSpan maxAge) =>
+        db.Database.ExecuteSql($"DELETE FROM idempotency_keys WHERE created_at < now() - {maxAge}");
 }

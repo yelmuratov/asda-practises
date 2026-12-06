@@ -1,4 +1,4 @@
-// P10 hotel booking: the P06 modular monolith behind an HTTP API on http://localhost:5080, with its
+// P11 hotel booking: the P06 modular monolith behind an HTTP API on http://localhost:5080, with its
 // reservations in PostgreSQL and the free-room search cached in Redis (first: docker compose up -d).
 // This file is the wiring: the only app file that names the Internal classes of the modules.
 //   dotnet run --project HotelBooking            -> the API on http://localhost:5080
@@ -10,6 +10,7 @@
 // P10, also for experiments:
 //   HOTEL_EMAIL_SECONDS=1   the confirmation email takes 1 s, like a real mail server
 //   HOTEL_QUEUE_CAPACITY=10, HOTEL_WORKERS=1   the confirmation queue's limit and its workers (these are the defaults)
+// P11: POST /reservations accepts an Idempotency-Key header (ADR-005); keys older than 24 hours are deleted hourly.
 using System.Globalization;
 using HotelBooking.Api;
 using HotelBooking.Notifications.Internal;
@@ -77,6 +78,24 @@ void RunApi()
     }
 
     HotelApi.Map(app, rooms, UnitOfWork, stats, cache, notifications);
+
+    // P11: idempotency keys are kept 24 hours, far longer than any client keeps retrying, then deleted:
+    // once when the app starts and every hour after, so a key lives 24 to 25 hours. A failed cleanup is
+    // only written down; the next one tries again (an exception here would stop the whole app).
+    var keyCleanup = new Timer(_ =>
+    {
+        try
+        {
+            using var db = databases.CreateDbContext();
+            var deleted = PostgresIdempotencyStore.DeleteOlderThan(db, TimeSpan.FromHours(24));
+            Console.WriteLine($"Idempotency keys older than 24 hours deleted: {deleted}");
+        }
+        catch (Exception error)
+        {
+            Console.WriteLine($"Idempotency key cleanup failed, trying again in an hour: {error.Message}");
+        }
+    }, null, TimeSpan.Zero, TimeSpan.FromHours(1));
+    app.Lifetime.ApplicationStopping.Register(() => keyCleanup.Dispose());
 
     // P10 Step 6: when the app is asked to stop (Ctrl+C, SIGTERM, a deploy), send what is still queued
     // first, for at most 15 s: a full queue of 10 at 1 s an email fits. ApplicationStopped comes after
