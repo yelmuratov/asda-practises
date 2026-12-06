@@ -15,7 +15,7 @@ namespace HotelBooking.Tests;
 // The API tests: HTTP in, HTTP out, with the reservations in a list. ASP.NET Core's test server
 // runs the web app inside the test, so they need no running server, no network and no database.
 // P07 wrote four, P08 added two for the cache and P09 one for two bookings at the same moment.
-// P11 adds the ones for a booking sent again with the same Idempotency-Key.
+// P11 adds the ones for a booking sent again with the same Idempotency-Key, P12 the ones for the booking page and the replica.
 public class ApiTests
 {
     private static readonly Room[] Rooms = [new("R7", "Standard"), new("R8", "Deluxe")];
@@ -39,21 +39,43 @@ public class ApiTests
     // The web app with the in-memory store, counted for GET /stats, and the cache in a dictionary.
     // slowStepMs widens the gap between check and save, as HOTEL_SLOW_STEP does for the real app.
     // P11: sender replaces the email sender, so a test can make every confirmation fail.
-    private static async Task<(HttpClient Client, InMemoryReservationStore Store)> NewClientWithStore(int slowStepMs = 0, INotificationSender? sender = null)
+    // P12: replicaIsBehind gives the app a replica that never receives a write, like a real replica whose
+    // replay is paused. Otherwise the replica is the primary's own store, a replica that is never behind,
+    // which is what every test before P12 assumes.
+    private static async Task<(HttpClient Client, InMemoryReservationStore Store)> NewClientWithStore(int slowStepMs = 0,
+        INotificationSender? sender = null, bool replicaIsBehind = false)
     {
         var stats = new Stats();
         var store = new InMemoryReservationStore();
         var service = new BookingService(Rooms, new CountingReservationStore(store, stats), sender ?? new EmailNotificationSender(), slowStepMs);
+        var replica = replicaIsBehind
+            ? new BookingService(Rooms, new CountingReservationStore(new InMemoryReservationStore(), stats), new EmailNotificationSender())
+            : service;
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         var app = builder.Build();
         var keys = new InMemoryIdempotencyStore(); // one for the whole test, as one table serves the whole app
-        HotelApi.Map(app, Rooms, work => work(service, keys), stats, new AvailabilityCache(new InMemoryKeyValueStore())); // a list in memory has nothing to save at the end of a request
+        HotelApi.Map(app, Rooms,
+            work => work(service, keys), // a list in memory has nothing to save at the end of a request
+            (wanted, work) => new ReadAnswer(work(wanted == ReadFrom.Primary ? service : replica), wanted),
+            stats, new AvailabilityCache(new InMemoryKeyValueStore()));
         await app.StartAsync();
         return (app.GetTestClient(), store);
     }
 
     private static async Task<HttpClient> NewClient() => (await NewClientWithStore()).Client;
+
+    // P12: a GET that sends back the cookie an earlier answer set, the way a browser would.
+    private static HttpRequestMessage Read(string path, HttpResponseMessage? after = null)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, path);
+        if (after is not null && after.Headers.TryGetValues("Set-Cookie", out var cookies))
+            request.Headers.Add("Cookie", cookies.Select(cookie => cookie.Split(';')[0]));
+        return request;
+    }
+
+    // P12: which database answered a read.
+    private static string AnsweredBy(HttpResponseMessage response) => response.Headers.GetValues(HotelApi.ReadFromHeader).Single();
 
     // P11: a POST carrying an Idempotency-Key header, as a client sends it on every attempt at one booking.
     private static HttpRequestMessage Booking(string key, object body) => new(HttpMethod.Post, "/reservations")
@@ -203,5 +225,35 @@ public class ApiTests
         Assert.Equal("""{"id":"R101","status":"Confirmed","notificationFailed":true}""", await first.Content.ReadAsStringAsync());
         Assert.Equal(await first.Content.ReadAsStringAsync(), await retry.Content.ReadAsStringAsync());
         Assert.Equal(1, store.Count);
+    }
+
+    // P12 Step 3: the booking page answers the booking, or 404 for an id nobody booked.
+    [Fact]
+    public async Task A_booking_can_be_read_back()
+    {
+        var client = await NewClient();
+        await client.PostAsJsonAsync("/reservations", Maya);
+
+        var page = await client.GetAsync("/reservations/R101");
+        var missing = await client.GetAsync("/reservations/R999");
+
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        Assert.Equal("""{"id":"R101","room":"R7","checkIn":"2026-11-12","checkOut":"2026-11-14","status":"Confirmed"}""", await page.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.Equal("NotFound", await Title(missing));
+    }
+
+    // P12: Maya books and opens her booking page at once, while the replica has not replayed her booking.
+    // She must see it, answered by the primary. Until her reads are routed (Step 4) this gets the replica's 404.
+    [Fact]
+    public async Task A_guest_sees_her_own_booking_while_the_replica_is_behind()
+    {
+        var (client, _) = await NewClientWithStore(replicaIsBehind: true);
+        var booked = await client.PostAsJsonAsync("/reservations", Maya);
+
+        var page = await client.SendAsync(Read("/reservations/R101", after: booked));
+
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        Assert.Equal("primary", AnsweredBy(page));
     }
 }

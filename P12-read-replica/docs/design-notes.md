@@ -625,3 +625,15 @@ The three checks passed: `streaming | async`, `pg_is_in_recovery = t`, and an `I
 
 Three bursts of 200 000 rows: the replica had the last row 141, 126 and 89 ms after the commit, and was 16–32 MB behind straight after. A single row took 1–3 ms. I timed them with a loop on the replica watching for the last row by primary key, against the same host clock as the primary's commit time. Doing it that way, rather than only reading `pg_stat_replication`, showed that `replay_lag` straight after a burst (225–356 ms) overstated the real wait; the sheet expected it to show the old quiet value. `bytes_behind` is the number to trust right after a write. My first run read the two columns in a second `docker compose exec`, about 100 ms later, and saw 0 bytes behind every time; reading them in the same session as the INSERT fixed that. Table in `replica-lag.md`.
 
+## Reading from the replica (Step 3)
+
+- `GET /reservations/{id}` is the guest's booking page: id, room, dates and status, or 404 `NotFound`. It shows no name and no email, because ids are easy to guess (R101, R102, ...); anyone can still see which rooms are booked when, which is a question for S4. It uses `BookingService.FindReservation`, which is the store's existing `Find`.
+- `Program.cs` has a second connection, to the replica on 15433 (`HOTEL_REPLICA_PORT`). `Reads` runs one read there with no transaction. If Npgsql fails to reach the replica (it finds `NpgsqlException` anywhere in the chain), `Reads` asks the primary instead.
+- `Api/Reads.cs` holds `ReadFrom`, `ReadAnswer` and `ReadWork`. Every read answers with `Hotel-Read-From`.
+- The search's cache miss now reads through `Reads`. Writes keep P11's unit of work, untouched.
+- In the tests, `replicaIsBehind` gives the app a replica store that never receives a write.
+
+New test `A_booking_can_be_read_back` passes. `A_guest_sees_her_own_booking_while_the_replica_is_behind` fails with 404, as it should until Step 4: 30 passed, 1 failed.
+
+Live, with the replica's replay paused, Maya booked R362 and her refresh got 404 from the replica, 13 696 bytes behind. After resuming: 200, from the replica (`replica-lag.md`). The refresh said 404 because it read a copy that had not yet applied her commit. Her booking existed only on the primary for that moment.
+

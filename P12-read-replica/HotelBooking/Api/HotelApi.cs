@@ -21,6 +21,9 @@ public delegate IResult UnitOfWork(Func<BookingService, IIdempotencyStore, IResu
 // exists), calls BookingService once and turns its answer into HTTP.
 public static class HotelApi
 {
+    // P12: which database answered a read, primary or replica. For watching the replica in the lab.
+    public const string ReadFromHeader = "Hotel-Read-From";
+
     private static readonly string[] Fields = ["guestName", "guestEmail", "room", "checkIn", "checkOut"];
     private const string BodyDetail = "The body must be JSON with guestName, guestEmail, room, checkIn and checkOut.";
     private const string DateDetail = "checkIn and checkOut must be dates such as 2026-11-12.";
@@ -46,15 +49,22 @@ public static class HotelApi
         _ => Problem(400, "InvalidDates", "checkOut must be after checkIn."),
     };
 
-    public static void Map(WebApplication app, IReadOnlyList<Room> rooms, UnitOfWork unitOfWork, Stats stats, AvailabilityCache cache,
-        ICountingNotificationSender? notifications = null)
+    // Says which database answered, then gives the answer.
+    private static IResult Answered(HttpResponse response, ReadAnswer read)
+    {
+        response.Headers[ReadFromHeader] = read.From == ReadFrom.Primary ? "primary" : "replica";
+        return read.Result;
+    }
+
+    public static void Map(WebApplication app, IReadOnlyList<Room> rooms, UnitOfWork unitOfWork, ReadWork reads, Stats stats,
+        AvailabilityCache cache, ICountingNotificationSender? notifications = null)
     {
         // The contract itself, so a client can read it from the running app.
         app.MapGet("/openapi.yaml", () => Results.Text(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "openapi.yaml")), "application/yaml"));
 
         app.MapGet("/stats", () => Results.Json(stats.Answer(notifications?.Counts())));
 
-        app.MapGet("/rooms/availability", (string? checkIn, string? checkOut, string? limit, string? after) =>
+        app.MapGet("/rooms/availability", (HttpResponse response, string? checkIn, string? checkOut, string? limit, string? after) =>
         {
             if (ParseDate(checkIn) is not { } start || ParseDate(checkOut) is not { } end) return Problem(400, "InvalidDates", DateDetail);
             var stay = new DateRange(start, end);
@@ -74,12 +84,13 @@ public static class HotelApi
                 return Page(rooms.Where(room => numbers.Contains(room.Number))); // no unit of work, no database
             }
             stats.AddCacheMiss();
-            return unitOfWork((service, _) =>
+            // P12: a search may be a moment old, so a miss reads the replica (a read: no transaction).
+            return Answered(response, reads(ReadFrom.Replica, service =>
             {
                 var free = service.FindFreeRooms(stay);
                 cache.Set(key, string.Join(",", free.Select(room => room.Number).Order(StringComparer.Ordinal)));
                 return Page(free);
-            });
+            }));
 
             // Paging works on the copy, so one copy serves every page (limit and after).
             IResult Page(IEnumerable<Room> free)
@@ -155,6 +166,20 @@ public static class HotelApi
             if (answer is IStatusCodeHttpResult { StatusCode: 201 }) cache.Invalidate();
             return answer;
         });
+
+        // P12: one reservation, the guest's booking page. It may be a moment old, so it reads the replica.
+        // No guest name or email in it: an id is easy to guess (R101, R102, ...).
+        app.MapGet("/reservations/{id}", (HttpResponse response, string id) =>
+            Answered(response, reads(ReadFrom.Replica, service => service.FindReservation(id) is { } found
+                ? Results.Json(new
+                {
+                    id = found.Id,
+                    room = found.Room.Number,
+                    checkIn = found.Stay.CheckIn,
+                    checkOut = found.Stay.CheckOut,
+                    status = found.Status.ToString(),
+                })
+                : Problem(404, "NotFound", $"There is no reservation {id}."))));
 
         app.MapDelete("/reservations/{id}", (string id) =>
         {

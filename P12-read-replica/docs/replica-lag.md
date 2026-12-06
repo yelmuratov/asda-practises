@@ -48,3 +48,27 @@ The one-row times come from my first run. In the second run the primary's timest
 So the replica is about a millisecond behind for a booking, and 90–150 ms behind straight after a burst of 200 000 rows. A read sent to it in that moment can miss the write.
 
 **Which number to trust straight after a large write: `bytes_behind`.** It is the distance between two positions in the same log, right now: 16–32 MB still to apply, then 0. `replay_lag` is about the past. Straight after a burst it said 225–356 ms, which is more than the 89–141 ms the replica still needed. It is the time the last confirmed position took, and part of the burst had been waiting on the primary since the INSERT began. The sheet expected it to still show the quiet figure; on my laptop it showed an old, larger one. Either way it does not answer "is the replica behind now?". And a third way often seen, `now() - pg_last_xact_replay_timestamp()` on the replica, keeps growing on a quiet system that is perfectly up to date.
+
+## The empty refresh
+
+The booking page (`GET /reservations/{id}`) and the search's cache miss now read the replica, and every read answers with `Hotel-Read-From: replica` or `primary`. To make the replica's millisecond last long enough to look at, I paused its replay (`SELECT pg_wal_replay_pause();` on the replica), then booked and opened the booking page:
+
+```text
+-- replica replay paused: paused
+HTTP/1.1 201 Created
+{"id":"R362","status":"Confirmed","notificationFailed":false}
+-- the booking page for R362, at once:
+HTTP/1.1 404 Not Found
+Hotel-Read-From: replica
+{"title":"NotFound","status":404,"detail":"There is no reservation R362."}
+-- bytes the replica has not applied: 13696
+
+-- replay resumed; the booking page again:
+HTTP/1.1 200 OK
+Hotel-Read-From: replica
+{"id":"R362","room":"R7","checkIn":"2027-12-12","checkOut":"2027-12-14","status":"Confirmed"}
+```
+
+The booking was committed on the primary and Maya was told 201. Her refresh went to the replica, which answered truthfully about the rows it had: there was no R362 yet. Nothing was broken; it was 13 696 bytes behind. Normally that lasts about a millisecond, so she would see this rarely, and it would never reproduce when she reported it. That is the worst kind of bug.
+
+A search that missed the cache read the replica too (`Hotel-Read-From: replica`). The same search again came from Redis, with no header.

@@ -1,4 +1,4 @@
-// P11 hotel booking: the P06 modular monolith behind an HTTP API on http://localhost:5080, with its
+// P12 hotel booking: the P06 modular monolith behind an HTTP API on http://localhost:5080, with its
 // reservations in PostgreSQL and the free-room search cached in Redis (first: docker compose up -d).
 // This file is the wiring: the only app file that names the Internal classes of the modules.
 //   dotnet run --project HotelBooking            -> the API on http://localhost:5080
@@ -11,6 +11,7 @@
 //   HOTEL_EMAIL_SECONDS=1   the confirmation email takes 1 s, like a real mail server
 //   HOTEL_QUEUE_CAPACITY=10, HOTEL_WORKERS=1   the confirmation queue's limit and its workers (these are the defaults)
 // P11: POST /reservations accepts an Idempotency-Key header (ADR-005); keys older than 24 hours are deleted hourly.
+// P12: reads that may be a moment old go to the replica on 15433 (HOTEL_REPLICA_PORT).
 using System.Globalization;
 using HotelBooking.Api;
 using HotelBooking.Notifications.Internal;
@@ -19,6 +20,8 @@ using HotelBooking.Reservations.Internal;
 using HotelBooking.Rooms;
 using HotelBooking.Rooms.Internal;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Npgsql;
 using StackExchange.Redis;
 
 var r7 = new Room("R7", "Standard");
@@ -40,6 +43,8 @@ void RunApi()
     // on this laptop (HOTEL_DB_PORT and HOTEL_REDIS_PORT override them, e.g. 5432 and 6379 where those are free).
     var builder = WebApplication.CreateBuilder(args);
     var connection = $"Host=localhost;Port={Environment.GetEnvironmentVariable("HOTEL_DB_PORT") ?? "15432"};Database=hotel;Username=hotel;Password=hotel";
+    // P12: the replica, same user and password, beside the primary (HOTEL_REPLICA_PORT overrides it).
+    var replicaConnection = $"Host=localhost;Port={Environment.GetEnvironmentVariable("HOTEL_REPLICA_PORT") ?? "15433"};Database=hotel;Username=hotel;Password=hotel";
     builder.Services.AddDbContextFactory<RoomsDb>(options => options.UseNpgsql(connection));
     builder.Services.AddDbContextFactory<ReservationsDb>(options => options.UseNpgsql(connection));
     var app = builder.Build();
@@ -47,6 +52,9 @@ void RunApi()
     // The rooms are read once, when the app starts; the reservations are read and written per request.
     var rooms = new PostgresRoomCatalog(app.Services.GetRequiredService<IDbContextFactory<RoomsDb>>()).All();
     var databases = app.Services.GetRequiredService<IDbContextFactory<ReservationsDb>>();
+    // P12: the same tables on the replica. A second factory, not a second registration: the container
+    // holds one factory per DbContext type.
+    var replicaDatabases = new PooledDbContextFactory<ReservationsDb>(new DbContextOptionsBuilder<ReservationsDb>().UseNpgsql(replicaConnection).Options);
     var email = new EmailNotificationSender(double.Parse(Environment.GetEnvironmentVariable("HOTEL_EMAIL_SECONDS") ?? "0", CultureInfo.InvariantCulture));
     // P10: the booking puts the confirmation on a queue and answers; a background worker sends it.
     // The queue holds at most 10 (HOTEL_QUEUE_CAPACITY); when it is full a confirmation is refused and counted.
@@ -77,7 +85,41 @@ void RunApi()
         return result;
     }
 
-    HotelApi.Map(app, rooms, UnitOfWork, stats, cache, notifications);
+    // P12: one read, on the database the API asked for. No transaction and nothing to save. If the replica
+    // does not answer (stopped, starting, refusing connections), the read is asked again on the primary,
+    // which always has the answer, and the answer says so.
+    ReadAnswer Reads(ReadFrom wanted, Func<BookingService, IResult> work)
+    {
+        if (wanted == ReadFrom.Replica)
+        {
+            try
+            {
+                return new ReadAnswer(ReadOn(replicaDatabases, work), ReadFrom.Replica);
+            }
+            catch (Exception error) when (CameFromPostgres(error))
+            {
+                Console.WriteLine($"The replica did not answer ({error.GetBaseException().Message}); reading from the primary.");
+            }
+        }
+        return new ReadAnswer(ReadOn(databases, work), ReadFrom.Primary);
+    }
+
+    IResult ReadOn(IDbContextFactory<ReservationsDb> factory, Func<BookingService, IResult> work)
+    {
+        using var db = factory.CreateDbContext();
+        var store = new PostgresReservationStore(db, rooms);
+        return work(new BookingService(rooms, new CountingReservationStore(store, stats), notifications));
+    }
+
+    // Npgsql's errors, wherever EF Core has wrapped them: a refused connection, "the database system is starting up".
+    static bool CameFromPostgres(Exception? error)
+    {
+        for (; error is not null; error = error.InnerException)
+            if (error is NpgsqlException) return true;
+        return false;
+    }
+
+    HotelApi.Map(app, rooms, UnitOfWork, Reads, stats, cache, notifications);
 
     // P11: idempotency keys are kept 24 hours, far longer than any client keeps retrying, then deleted:
     // once when the app starts and every hour after, so a key lives 24 to 25 hours. A failed cleanup is

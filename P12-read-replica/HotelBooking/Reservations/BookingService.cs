@@ -43,4 +43,7 @@ public class BookingService(IReadOnlyList<Room> rooms, IReservationStore store, 
     }
 
     public bool Cancel(string reservationId) => store.Find(reservationId)?.Cancel() ?? false;
+
+    // P12: one reservation, Confirmed or Cancelled, for the guest's booking page; null if there is none.
+    public Reservation? FindReservation(string reservationId) => store.Find(reservationId);
 }
